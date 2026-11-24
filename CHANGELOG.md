@@ -18,6 +18,13 @@ Batch Simulator
 - Parallel workers are started with "spawn" on every platform (forking the
   multi-threaded GUI on Linux could deadlock).
 
+RAFT agents
+- *From RAFT agent…* (Simulator, Chain Transfer) fills the per-monomer Ctr from
+  48 published transfer constants of 29 RAFT agents (Moad, Rizzardo and Thang,
+  Polymer 2008, Tables 9, 14 and 21, with the primary reference of each). The
+  entries used are recorded as `ctr_sources` in recipes and dataset provenance.
+  See docs/RAFT_AGENTS.md.
+
 Simulator and Analysis
 - New *Composition along chain* panel (selectable; the previous absolute-position
   density is still available): the fraction of each monomer against normalised

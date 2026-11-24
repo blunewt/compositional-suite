@@ -266,3 +266,64 @@ def test_binned_incorporation_is_smooth_and_follows_drift():
     c2, a2, _ = g.initialize_chains([50, 50], 60, 99)
     x2, o2 = analysis.binned_incorporation(c2, a2, width=5.0)
     assert o2[0, 0] > 0.7 and o2[-1, 0] < 0.2           # M1 first, M2 last
+
+
+# --- RAFT-agent Ctr presets ------------------------------------------------------
+
+def test_raft_table_rows_and_values():
+    from compositional_suite import raft_agents as ra
+    rows = ra.entries()
+    assert len(rows) == 48 and len({e.id for e in rows}) == 48
+    assert all(e.reference and e.source.startswith("Moad, Rizzardo, Thang") for e in rows)
+    cdb = next(es for _k, n, _c, es in ra.agents() if n == "Cumyl dithiobenzoate")
+    mma = ra.default_entry_for(cdb, "MMA")
+    assert (mma.monomer, mma.ctr_app, mma.value, mma.value_kind) == (
+        "Methyl methacrylate", "5.9", 56.0, "Ctr")              # main-equilibrium Ctr preferred
+    sty = ra.default_entry_for(cdb, "Styrene")
+    assert sty.value == 2000.0 and sty.temperature_C == "60"     # 60 °C row before 110 °C
+    assert ra.get("RAFT-027").value_text() == ">=1000"           # bounds keep their qualifier
+    assert ra.parse_value("<0.03") == (0.03, "<")
+
+
+def test_ctr_from_raft_agent_fills_inputs_and_provenance(app, win, monkeypatch, tmp_path):
+    from compositional_suite import library_dialogs, raft_agents as ra
+    win._set_library_provenance("sim", ["Styrene", "Methyl methacrylate"], None)
+    seen = {}
+
+    def fake_exec(dlg):
+        seen["agent"] = dlg.agent_combo.currentText()
+        seen["slots"] = [c.currentData() for c in dlg.slot_combos]
+        dlg._accept()
+        return library_dialogs.QDialog.Accepted
+    monkeypatch.setattr(library_dialogs.RaftAgentDialog, "exec_", fake_exec)
+    assert win.target_pdi_check.isChecked()
+    win.fill_ctr_from_raft_agent()
+    # the agent with the best data for both named monomers: main-equilibrium Ctr at 60 °C
+    assert seen["agent"].startswith("Cumyl dithiobenzoate")
+    assert not win.target_pdi_check.isChecked() and not win.ctr_ideal_check.isChecked()
+    assert [s.value() for s in win.ctr_inputs] == [2000.0, 56.0]
+    srcs = win._current_ctr_sources()
+    assert {k: ra.get(v).monomer for k, v in srcs.items()} == {"1": "Styrene", "2": "Methyl methacrylate"}
+    assert "Cumyl dithiobenzoate" in win.ctr_source_label.text()
+    # the run records them in recipes and exported metadata
+    win.n_chains_spin.setValue(200)
+    win.block_len_spin.setValue(30)
+    _run_first_block(app, win)
+    assert win._gather_simulator_recipe()["global"]["ctr_sources"] == srcs
+    out = tmp_path / "c.csv"
+    monkeypatch.setattr(QFileDialog, "getSaveFileName", staticmethod(lambda *a, **k: (str(out), "")))
+    win.export_data()
+    assert json.loads((tmp_path / "c.meta.json").read_text())["ctr_sources"] == srcs
+    assert "# ctr_sources=" in out.read_text()
+
+
+def test_hand_edit_drops_ctr_provenance(app, win, monkeypatch):
+    from compositional_suite import library_dialogs
+    monkeypatch.setattr(library_dialogs.RaftAgentDialog, "exec_",
+                        lambda dlg: (dlg.slot_combos[0].setCurrentIndex(1), dlg._accept(),
+                                     library_dialogs.QDialog.Accepted)[-1])
+    win.fill_ctr_from_raft_agent()
+    assert win._current_ctr_sources() == {"1": "RAFT-001"}      # first agent, first entry
+    win.ctr_inputs[0].setValue(77.0)
+    assert win._current_ctr_sources() is None
+    assert "edited by hand" in win.ctr_source_label.text()

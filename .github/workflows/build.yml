@@ -43,7 +43,7 @@ jobs:
       - name: GUI module imports with only the declared dependencies
         env:
           QT_QPA_PLATFORM: offscreen
-        run: python -c "from compositional_suite.app import main; from compositional_suite import reactivity_library as rl; assert rl.available(), 'library data not packaged'; print('ok')"
+        run: python -c "from compositional_suite.app import main; from compositional_suite import reactivity_library as rl; assert rl.available(), 'library data not packaged'; from compositional_suite import raft_agents as ra; assert ra.available(), 'RAFT-agent data not packaged'; print('ok')"
 
       - name: Install extras for tests
         run: pip install ".[all,test]"

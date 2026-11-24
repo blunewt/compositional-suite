@@ -1233,7 +1233,21 @@ class CompositionalSuiteApp(QMainWindow):
         )
         self.ctr_layout = QGridLayout(self.ctr_group_box)
         layout.addWidget(self.ctr_group_box)
-        layout.addWidget(self.ctr_ideal_check)
+        ctr_row = QHBoxLayout()
+        ctr_row.addWidget(self.ctr_ideal_check)
+        ctr_row.addStretch(1)
+        self.ctr_raft_btn = QPushButton("From RAFT agent…")
+        self.ctr_raft_btn.setToolTip(
+            "Fill Ctr from published transfer constants of RAFT agents\n"
+            "(Moad, Rizzardo and Thang 2008; primary references listed).")
+        self.ctr_raft_btn.clicked.connect(self.fill_ctr_from_raft_agent)
+        ctr_row.addWidget(self.ctr_raft_btn)
+        layout.addLayout(ctr_row)
+        self.ctr_source_label = QLabel("")
+        self.ctr_source_label.setWordWrap(True)
+        layout.addWidget(self.ctr_source_label)
+        self.target_pdi_check.toggled.connect(lambda *_: self._update_ctr_source_label())
+        self.ctr_ideal_check.toggled.connect(lambda *_: self._update_ctr_source_label())
 
         self.retain_monomers_checkbox = QCheckBox("Retain residual monomers before next block")
         layout.addWidget(self.retain_monomers_checkbox)
@@ -1673,6 +1687,7 @@ class CompositionalSuiteApp(QMainWindow):
             spin.setMaximumWidth(_MONOMER_SPIN_WIDTH)
             spin.setDisabled(self.ctr_ideal_check.isChecked()
                              or self.target_pdi_check.isChecked())
+            spin.valueChanged.connect(self._on_ctr_edited)
             label = QLabel(f"Ctr<sub>{i+1}</sub>:")
             # Wrap onto extra rows instead of one ever-widening row: vertical
             # growth is scrollable, horizontal growth is what crowds the plots.
@@ -1827,6 +1842,90 @@ class CompositionalSuiteApp(QMainWindow):
         if not st["filling"] and st["sources"] and not st["edited"]:
             st["edited"] = True
             self._update_names_label(tab)
+
+    # -- Ctr from a RAFT agent ------------------------------------------------
+
+    def _ctr_state(self) -> dict:
+        if not hasattr(self, "_ctr_src_state"):
+            self._ctr_src_state = {"sources": None, "edited": False, "filling": False}
+        return self._ctr_src_state
+
+    def _current_ctr_sources(self):
+        """{"1": "RAFT-004", ...} for Ctr values taken from the RAFT-agent table and
+        still in use (not edited by hand, not replaced by target-Đ or ideal mode)."""
+        st = self._ctr_state()
+        if (not st["sources"] or st["edited"] or self.target_pdi_check.isChecked()
+                or self.ctr_ideal_check.isChecked()):
+            return None
+        return dict(st["sources"])
+
+    def _set_ctr_provenance(self, sources):
+        st = self._ctr_state()
+        st.update(sources=dict(sources) if sources else None, edited=False)
+        self._update_ctr_source_label()
+
+    def _on_ctr_edited(self, *_):
+        st = self._ctr_state()
+        if not st["filling"] and st["sources"] and not st["edited"]:
+            st["edited"] = True
+            self._update_ctr_source_label()
+
+    def _update_ctr_source_label(self):
+        label = getattr(self, "ctr_source_label", None)
+        if label is None:
+            return
+        st = self._ctr_state()
+        if not st["sources"]:
+            label.setText("")
+            return
+        from . import raft_agents
+        parts = []
+        for slot, eid in sorted(st["sources"].items(), key=lambda kv: int(kv[0])):
+            e = raft_agents.get(eid)
+            if e is not None:
+                parts.append(f"Ctr{slot} {e.value_text()} ({e.abbr}, {e.temperature_C} °C)")
+        agents = {raft_agents.get(e).agent for e in st["sources"].values() if raft_agents.get(e)}
+        text = f"<i>{' / '.join(sorted(agents))}: {'; '.join(parts)}</i>"
+        if st["edited"]:
+            text += " <i>(edited by hand since)</i>"
+        elif self.target_pdi_check.isChecked() or self.ctr_ideal_check.isChecked():
+            text += " <i>(not used: Ctr is set by the mode above)</i>"
+        label.setText(text)
+
+    def fill_ctr_from_raft_agent(self):
+        """Opens the RAFT-agent table and writes the chosen Ctr values."""
+        from . import raft_agents
+        if not raft_agents.available():
+            QMessageBox.warning(self, "RAFT-agent table not found",
+                                "The RAFT-agent data file is missing.")
+            return
+        from .library_dialogs import RaftAgentDialog
+        n = self.n_mons_spin.value()
+        names = self._lib_state("sim")["names"]
+        dlg = RaftAgentDialog(n, monomer_names=names,
+                              current_values=[s.value() for s in self.ctr_inputs], parent=self)
+        if dlg.exec_() != QDialog.Accepted or not dlg.selection:
+            return
+        # A chosen agent means a known Ctr: leave target-Đ and ideal-exchange mode.
+        self.target_pdi_check.setChecked(False)
+        self.ctr_ideal_check.setChecked(False)
+        st = self._ctr_state()
+        st["filling"] = True
+        try:
+            for i, entry in dlg.selection.items():
+                v = entry.value
+                applied = min(max(v, self.ctr_inputs[i].minimum()), _MAX_CTR)
+                self.ctr_inputs[i].setValue(applied)
+                note = "" if applied == v else f" (published {v:g}; the input's limit is {applied:g})"
+                self.log(f"Ctr{i + 1} = {entry.value_text()}{note}: {entry.agent}, "
+                         f"{entry.monomer}, {entry.temperature_C} °C, {entry.basis}. "
+                         f"{entry.reference}; via {entry.source}.")
+        finally:
+            st["filling"] = False
+        self._set_ctr_provenance({str(i + 1): e.id for i, e in dlg.selection.items()})
+        kept = [i + 1 for i in range(n) if i not in dlg.selection]
+        if kept:
+            self.log("Ctr kept as before for monomer(s) " + ", ".join(map(str, kept)) + ".")
 
     def fill_r_from_library(self, tab: str):
         """Opens the library picker and writes the chosen values into r_ij."""
@@ -1987,6 +2086,7 @@ class CompositionalSuiteApp(QMainWindow):
                     "monomer_names": st["names"],
                     "r_sources": (st["sources"] if st["sources"] and not st["edited"]
                                   else None),
+                    "ctr_sources": self._current_ctr_sources(),
                 }
                 if self.seed_check.isChecked():
                     params['seed'] = self.seed_spin.value()
@@ -3912,7 +4012,7 @@ class CompositionalSuiteApp(QMainWindow):
         # The monomer set, chain count, reactivity ratios and seed are equally
         # fixed once chains exist: the engine ignores later edits, so the
         # widgets must not suggest otherwise (and exports must not read them).
-        for w in (self.ctr_group_box, self.ctr_ideal_check,
+        for w in (self.ctr_group_box, self.ctr_ideal_check, self.ctr_raft_btn,
                   self.target_pdi_check, self.target_pdi_spin,
                   self.n_mons_spin, self.n_chains_spin, self.seed_check,
                   self.seed_spin, self.rr_group_box):
@@ -3977,6 +4077,8 @@ class CompositionalSuiteApp(QMainWindow):
             "ctr": recipe_io.ctr_to_json(self._current_ctr()),
             "seed": self.seed_spin.value() if self.seed_check.isChecked() else None,
             "prune_dp": self.prune_spin.value(),
+            **({"ctr_sources": self._current_ctr_sources()}
+               if self._current_ctr_sources() else {}),
         }, st["names"], st["sources"] if not st["edited"] else None)
 
     def _engine_global_setup(self) -> dict:
@@ -3990,6 +4092,7 @@ class CompositionalSuiteApp(QMainWindow):
             "ctr": recipe_io.ctr_to_json(list(eng.Ctr)),
             "seed": eng.seed,
             "prune_dp": self.prune_spin.value(),
+            **({"ctr_sources": run["ctr_sources"]} if run.get("ctr_sources") else {}),
         }, run.get("monomer_names"), run.get("r_sources"))
 
     def _gather_simulator_recipe(self) -> dict:
@@ -4050,6 +4153,7 @@ class CompositionalSuiteApp(QMainWindow):
         if seed is not None:
             self.seed_spin.setValue(int(seed))
         self._set_library_provenance("sim", g.get("monomer_names"), g.get("r_sources"))
+        self._set_ctr_provenance(g.get("ctr_sources"))
         for note in recipe.get("_migration_notes", []):
             self.log(f"NOTE: {note}")
 

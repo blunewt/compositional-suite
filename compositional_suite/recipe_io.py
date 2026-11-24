@@ -46,8 +46,10 @@ terminal unit carrying the radical — e.g. ``[10.0, 200.0]``. The string
 ``"ideal"`` stands for the instantaneous-exchange limit (infinity), which has
 no portable JSON spelling, and is accepted in either position.
 
-``monomer_names`` and ``r_sources`` are optional. ``r_sources`` maps a 1-based
-pair ("1-2") to the reactivity-ratio library entry the values came from.
+``monomer_names``, ``r_sources`` and ``ctr_sources`` are optional. ``r_sources``
+maps a 1-based pair ("1-2") to the reactivity-ratio library entry the values
+came from; ``ctr_sources`` maps a 1-based monomer ("1") to the RAFT-agent table
+entry its Ctr came from (record only; ``ctr`` holds the values).
 ``r_values`` may also be the string ``"library"``: the matrix is then built
 from ``monomer_names`` with the library's default entry for every pair.
 
@@ -73,7 +75,7 @@ RECIPE_FORMAT_VERSION = 2
 # Order of the compact comment header written to the top of every CSV export.
 _HEADER_KEYS = (
     "engine_version", "date", "n_monomers", "monomer_names", "n_chains",
-    "r_ij", "r_sources", "Ctr", "seed", "prune_dp", "blocks",
+    "r_ij", "r_sources", "Ctr", "ctr_sources", "seed", "prune_dp", "blocks",
 )
 
 # Infinity has no portable JSON/YAML spelling, so the ideal-exchange limit is
@@ -243,6 +245,8 @@ def validate_recipe(recipe: dict) -> dict:
             raise ValueError(f"global.monomer_names must be a list of {n} strings.")
     if g.get("r_sources") is not None and not isinstance(g["r_sources"], dict):
         raise ValueError("global.r_sources must be an object such as {\"1-2\": \"OWN-0003\"}.")
+    if g.get("ctr_sources") is not None and not isinstance(g["ctr_sources"], dict):
+        raise ValueError("global.ctr_sources must be an object such as {\"1\": \"RAFT-004\"}.")
 
     r = g.get("r_values")
     if r == "library":
@@ -430,6 +434,8 @@ def build_dataset_metadata(global_setup: dict, blocks: list,
         meta["monomer_names"] = list(g["monomer_names"])
     if g.get("r_sources"):
         meta["r_sources"] = dict(g["r_sources"])
+    if g.get("ctr_sources"):
+        meta["ctr_sources"] = dict(g["ctr_sources"])
     if extra:
         meta.update(extra)
     return meta

@@ -88,7 +88,9 @@ The main window has four tabs:
 
 1. **Simulator** — configure reactivity ratios (typed in, or filled from the
    bundled library with **From library…**), monomer feed, and the chain
-   transfer constant Ctr (or a target Đ, solved for Ctr analytically); run single
+   transfer constant Ctr (typed in, taken from published RAFT agents with
+   **From RAFT agent…** — see [docs/RAFT_AGENTS.md](docs/RAFT_AGENTS.md) — or
+   solved analytically from a target Đ); run single
    or multi-block polymerisations; watch conversion curves, the composition along
    the chain and sequence heatmaps update in real time. In target-Đ mode the log
    compares the simulated Đ with the target after block 1.
