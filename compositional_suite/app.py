@@ -58,7 +58,6 @@ from matplotlib.backends.backend_qt5agg import FigureCanvasQTAgg as FigureCanvas
 from matplotlib.figure import Figure
 import matplotlib.pyplot as plt
 from matplotlib.lines import Line2D
-from scipy.interpolate import interp1d
 
 plt.rcParams['font.family'] = ['DejaVu Sans', 'Segoe UI', 'Arial', 'sans-serif']
 
