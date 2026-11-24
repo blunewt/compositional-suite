@@ -4322,7 +4322,20 @@ class CompositionalSuiteApp(QMainWindow):
                                 f"{added} ensembles added as {group}; they are placed when "
                                 f"you open the 3D Descriptor Space tab.")
 
+    def _batch_point_label(self, i, result):
+        """'r1 = 0.1', 'Feed of M1 (%) = 30' or 'point 3' for scan point i."""
+        scan = result.get("scan") or {}
+        if scan and scan.get("label") != "scan point":
+            return f"{scan['label']} = {float(scan['value']):.4g}"
+        return f"point {i + 1}"
+
     def export_batch_plot_data(self):
+        """
+        Excel workbook of the last batch, one row per scan point and window:
+        'Incorporation' (2 % conversion windows, as plotted), 'Occurrence per
+        step' (raw), and 'Summary' (as batch_summary.csv). Every row names its
+        scan point, the scanned value and the feed.
+        """
         if not self.batch_results:
             QMessageBox.warning(self, "No Data", "No batch data to export.")
             return
@@ -4332,24 +4345,37 @@ class CompositionalSuiteApp(QMainWindow):
         if not path:
             return
         try:
-            all_dfs = []
-            column_labels = []
-            for result in self.batch_results:
-                mrs_label = "_".join(map(str, result['mrs']))
-                conv_hist, occurrence_hist = analysis.align_occurrence(
-                    result['conv_hist'], result['occurrence_hist'])
-                if len(conv_hist) == 0 or occurrence_hist.ndim != 2:
-                    continue
-                data = {'Conversion (%)': conv_hist}
-                for i in range(occurrence_hist.shape[1]):
-                    data[f'Monomer {i + 1} Occurrence'] = occurrence_hist[:, i]
-                all_dfs.append(pd.DataFrame(data).set_index('Conversion (%)'))
-                column_labels.append(f"MRs_{mrs_label}")
-            if not all_dfs:
+            n_mons = len(self.batch_results[0]["mrs"])
+            windows, steps, summary = [], [], []
+            for i, result in enumerate(self.batch_results):
+                scan = result.get("scan") or {}
+                ident = {"scan_point": i + 1, "label": self._batch_point_label(i, result)}
+                if scan and scan.get("parameter") != "feed":
+                    ident["scan_parameter"] = scan.get("label")
+                    ident["scan_value"] = float(scan["value"])
+                ident.update({f"feed_M{k + 1}": float(m) for k, m in enumerate(result["mrs"])})
+                if result.get("amounts_hist") is not None:
+                    x, F = analysis.binned_incorporation(result["conv_hist"], result["amounts_hist"])
+                    for xc, row in zip(x, F):
+                        windows.append({**ident, "conversion_window_centre_pct": float(xc),
+                                        **{f"F_M{k + 1}": float(v) for k, v in enumerate(row)}})
+                conv, occ = analysis.align_occurrence(result["conv_hist"], result["occurrence_hist"])
+                if occ.ndim == 2:
+                    for xc, row in zip(conv, occ):
+                        steps.append({**ident, "conversion_pct": float(xc),
+                                      **{f"occurrence_M{k + 1}": float(v) for k, v in enumerate(row)}})
+                summary.append({**ident, **(result.get("summary") or {})})
+            if not windows and not steps:
                 QMessageBox.warning(self, "No Data", "No plottable data in batch.")
                 return
-            pd.concat(all_dfs, axis=1, keys=column_labels).to_excel(path)
-            self.log_batch(f"Exported plot data to {os.path.basename(path)}")
+            with pd.ExcelWriter(path) as xw:
+                if windows:
+                    pd.DataFrame(windows).to_excel(xw, sheet_name="Incorporation", index=False)
+                if steps:
+                    pd.DataFrame(steps).to_excel(xw, sheet_name="Occurrence per step", index=False)
+                pd.DataFrame(summary).to_excel(xw, sheet_name="Summary", index=False)
+            self.log_batch(f"Exported plot data to {os.path.basename(path)} "
+                           f"({len(self.batch_results)} scan points, {n_mons} monomers)")
             QMessageBox.information(self, "Success", f"Plot data exported to {path}")
         except Exception as e:
             QMessageBox.critical(self, "Export Error",

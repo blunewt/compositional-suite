@@ -253,7 +253,31 @@ def test_batch_plot_and_excel_export_after_a_run(app, win, monkeypatch, tmp_path
     out = tmp_path / "plot.xlsx"
     monkeypatch.setattr(QFileDialog, "getSaveFileName", staticmethod(lambda *a, **k: (str(out), "")))
     win.export_batch_plot_data()
-    assert out.exists() and len(pd.read_excel(out, header=[0, 1], index_col=0).columns) == 4
+    sheets = pd.read_excel(out, sheet_name=None)
+    assert set(sheets) == {"Incorporation", "Occurrence per step", "Summary"}
+    inc = sheets["Incorporation"]
+    assert sorted(inc["scan_point"].unique()) == [1, 2]
+    assert ((inc["F_M1"] + inc["F_M2"]).round(9) == 1).all()
+
+
+def test_batch_excel_export_names_points_of_a_non_feed_scan(app, win, monkeypatch, tmp_path):
+    pytest.importorskip("openpyxl")
+    import pandas as pd
+    win.n_chains_spin_batch.setValue(200)
+    win.parallel_check.setChecked(False)
+    win.output_dir_path = str(tmp_path)
+    win.scan_param_combo.setCurrentIndex(1)
+    win.param_start_spin.setValue(0.1); win.param_end_spin.setValue(10.0)
+    win.param_steps_spin.setValue(3)
+    _run_batch(app, win)
+    out = tmp_path / "r.xlsx"
+    monkeypatch.setattr(QFileDialog, "getSaveFileName", staticmethod(lambda *a, **k: (str(out), "")))
+    win.export_batch_plot_data()
+    inc = pd.read_excel(out, sheet_name="Incorporation")
+    assert list(inc["label"].unique()) == ["r1 = 0.1", "r1 = 1", "r1 = 10"]
+    assert sorted(inc["scan_value"].unique()) == pytest.approx([0.1, 1.0, 10.0])
+    summ = pd.read_excel(out, sheet_name="Summary")
+    assert list(summ["scan_value"]) == pytest.approx([0.1, 1.0, 10.0]) and "kappa_star" in summ
 
 
 def test_binned_incorporation_is_smooth_and_follows_drift():
