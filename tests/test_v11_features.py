@@ -327,3 +327,83 @@ def test_hand_edit_drops_ctr_provenance(app, win, monkeypatch):
     win.ctr_inputs[0].setValue(77.0)
     assert win._current_ctr_sources() is None
     assert "edited by hand" in win.ctr_source_label.text()
+
+
+# --- WP5: scanning any parameter -------------------------------------------------
+
+def _rows(path):
+    import csv
+    return list(csv.DictReader(open(path)))
+
+
+def test_batch_scan_of_a_reactivity_ratio(app, win, tmp_path):
+    win.n_chains_spin_batch.setValue(300)
+    win.parallel_check.setChecked(False)
+    win.output_dir_path = str(tmp_path)
+    win.scan_param_combo.setCurrentIndex(1)                     # reactivity ratio
+    assert win.param_log_check.isChecked()                      # log spacing proposed
+    win.scan_r_combo.setCurrentIndex(0)                         # r1
+    win.param_start_spin.setValue(0.1); win.param_end_spin.setValue(10.0)
+    win.param_steps_spin.setValue(3)
+    _run_batch(app, win)
+    rows = _rows(tmp_path / "batch_summary.csv")
+    assert [float(r["scan_value"]) for r in rows] == pytest.approx([0.1, 1.0, 10.0])
+    assert rows[0]["scan_parameter"].startswith("r1")
+    k = [float(r["kappa_star"]) for r in rows]
+    assert k[0] < k[1] < k[2]                                   # blockier as r1 grows
+    assert len(list(tmp_path.glob("NM*_scanr1*.csv"))) == 3     # one file per value
+    meta = json.loads(next(tmp_path.glob("NM*_scanr10.1*.meta.json")).read_text())
+    assert meta["r_ij"][0][0] == pytest.approx(0.1) and meta["scan"]["value"] == pytest.approx(0.1)
+    assert win.batch_desc_fig.axes and win.batch_to_cs_btn.isEnabled()
+    assert win.batch_summary_table.horizontalHeaderItem(1).text().startswith("r1")
+    win.add_batch_to_descriptor_space()          # same feed at every point
+    names = [n for files in win.descriptor_space_data.values() for n in files]
+    assert sum(n.startswith("r1 = ") for n in names) == 3
+
+
+def test_batch_scan_of_dp_solves_ctr_per_point(app, win, tmp_path):
+    win.n_chains_spin_batch.setValue(400)
+    win.parallel_check.setChecked(False)
+    win.output_dir_path = str(tmp_path)
+    win.scan_param_combo.setCurrentIndex(2)                     # block DP, target Đ mode
+    win.param_start_spin.setValue(30); win.param_end_spin.setValue(120)
+    win.param_steps_spin.setValue(3)
+    _run_batch(app, win)
+    rows = _rows(tmp_path / "batch_summary.csv")
+    assert [r["scan_value"] for r in rows] == ["30", "75", "120"]
+    ctr = [float(r["Ctr"]) for r in rows]
+    assert len(set(ctr)) == 3                                   # solved for every DP
+    assert all(abs(float(r["dispersity"]) - 1.2) < 0.06 for r in rows)
+    assert float(rows[0]["DPn"]) < float(rows[2]["DPn"])
+
+
+def test_batch_scan_of_ctr_and_recipe_round_trip(app, win, tmp_path):
+    win.n_chains_spin_batch.setValue(300)
+    win.parallel_check.setChecked(False)
+    win.output_dir_path = str(tmp_path)
+    win.scan_param_combo.setCurrentIndex(5)                     # Ctr
+    win.param_start_spin.setValue(1.0); win.param_end_spin.setValue(100.0)
+    win.param_steps_spin.setValue(3)
+    recipe = win._gather_batch_recipe()
+    _run_batch(app, win)
+    rows = _rows(tmp_path / "batch_summary.csv")
+    assert [float(r["Ctr"]) for r in rows] == pytest.approx([1.0, 10.0, 100.0])
+    d = [float(r["dispersity"]) for r in rows]
+    assert d[0] > d[1] > d[2]                                   # narrower with larger Ctr
+    win.scan_param_combo.setCurrentIndex(0)
+    win._apply_batch_recipe(recipe)
+    assert win.scan_param_combo.currentIndex() == 5 and win.param_end_spin.value() == 100.0
+
+
+def test_batch_scan_goes_to_the_descriptor_space(app, win, tmp_path):
+    win.n_chains_spin_batch.setValue(200)
+    win.num_steps_spin.setValue(3)
+    win.parallel_check.setChecked(False)
+    win.output_dir_path = str(tmp_path)
+    _run_batch(app, win)
+    before = sum(len(v) for v in win.descriptor_space_data.values())
+    win.add_batch_to_descriptor_space()
+    groups = win.descriptor_space_data
+    assert sum(len(v) for v in groups.values()) == before + 3
+    newest = [g for g, files in groups.items() if any(n.startswith("Feed of M1 (%) = ") for n in files)]
+    assert newest, list(groups.items())[:1]

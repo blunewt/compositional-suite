@@ -3,6 +3,13 @@
 ## 1.1.0 — unreleased
 
 Batch Simulator
+- Scan any parameter: the feed (as before), one reactivity ratio, the DP or
+  conversion of a block, the target Đ or Ctr, with linear or logarithmic
+  spacing. In target-Đ mode Ctr is solved for every point when the scan
+  changes block 1. Chain files and the summary record the scanned value.
+- New *Descriptors vs scan* tab: κ*, U and ⟨L⟩ against the scanned value and
+  the path through (κ*, U). *Add scan to 3D Descriptor Space* loads every
+  point as one group.
 - Dispersity is set as in the Simulator: a target Đ (now the default; Ctr is
   solved for block 1), a chain transfer constant, or ideal exchange. Batch
   recipes save the mode; 1.0 recipes open in Ctr mode as before.

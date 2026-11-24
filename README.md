@@ -101,11 +101,14 @@ The main window has four tabs:
    descriptor space, adapted from Guzman et al. so that copolymers,
    terpolymers and tetrapolymers share one scale, with three 2-D projections.
 4. **Batch Simulator** — sweep the monomer feed of one block (a linear scan of
-   one monomer or a grid over several), running a full simulation at each point,
+   one monomer or a grid over several), a reactivity ratio, a block's DP or
+   conversion, the target Đ or Ctr, running a full simulation at each point,
    with dispersity set as in the Simulator (target Đ, Ctr or ideal exchange).
    Runs go to the background (cancel at any time) and can use all CPU cores. Each
    point writes its chain CSV; `batch_summary.csv` collects composition, DPn, Đ,
-   κ*, U, ⟨L⟩ and, for two monomers, structural deviation, one row per point.
+   κ*, U, ⟨L⟩ and, for two monomers, structural deviation, one row per point;
+   a plot shows the descriptors against the scanned value, and the whole scan
+   can be added to the 3D Descriptor Space.
 
 ### Headless / command line
 

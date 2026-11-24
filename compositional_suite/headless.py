@@ -198,8 +198,17 @@ def run_batch_point(task: dict) -> dict:
     csv_path = None
     if chains and output_dir:
         mrs_tag = "_".join(f"{m:.1f}" for m in scan_mrs)
+        scan = task.get("scan") or {}
+        scan_tag = ""
+        if scan.get("parameter") not in (None, "feed"):
+            # Points of a non-feed scan share the feed: name them by the scanned value.
+            short = {"r": "r", "dp": "DP", "conversion": "conv",
+                     "target_dispersity": "D", "ctr": "Ctr"}.get(scan["parameter"], "x")
+            if scan["parameter"] == "r":
+                short = scan.get("label", "r").split(" ")[0]
+            scan_tag = f"_scan{short}{scan['value']:.4g}"
         fname = (f"NM{n_mons}_NC{n_chains}_B{len(blocks)}"
-                 f"_MRs_{mrs_tag}_Ctr{recipe_io.ctr_tag(ctr)}.csv")
+                 f"_MRs_{mrs_tag}{scan_tag}_Ctr{recipe_io.ctr_tag(ctr)}.csv")
         csv_path = os.path.join(output_dir, fname)
         meta = recipe_io.build_dataset_metadata(
             {"n_monomers": n_mons, "n_chains": n_chains,
@@ -210,6 +219,7 @@ def run_batch_point(task: dict) -> dict:
             [dict(b) for b in eng.block_history],
             extra={"scan_block": scan_block_idx + 1,
                    "scan_mrs": [round(m, 2) for m in scan_mrs],
+                   **({"scan": dict(task["scan"])} if task.get("scan") else {}),
                    **({"target_dispersity": float(target_pdi)}
                       if target_pdi is not None else {})},
         )
@@ -231,6 +241,7 @@ def run_batch_point(task: dict) -> dict:
         "ctr": recipe_io.ctr_to_json(ctr),
         "seed": effective_seed,
         "summary": summary,
+        "scan": dict(task["scan"]) if task.get("scan") else None,
     }
 
 
@@ -248,7 +259,9 @@ def write_batch_summary(path: str, results: list, n_mons: int, metadata: dict = 
     import csv
     import json
     rows = sorted(results, key=lambda r: r["index"])
-    cols = (["scan_point"] + [f"feed_M{i + 1}" for i in range(n_mons)] + ["Ctr", "seed"]
+    scanned = next((r["scan"] for r in rows if r.get("scan")), None)
+    scan_cols = ["scan_parameter", "scan_value"] if scanned else []
+    cols = (["scan_point"] + scan_cols + [f"feed_M{i + 1}" for i in range(n_mons)] + ["Ctr", "seed"]
             + list(_SUMMARY_TAIL) + [f"F_M{i + 1}" for i in range(n_mons)]
             + list(_SUMMARY_DESCRIPTORS))
     if any(any(k in (r.get("summary") or {}) for k in _SUMMARY_SD) for r in rows):
@@ -262,6 +275,9 @@ def write_batch_summary(path: str, results: list, n_mons: int, metadata: dict = 
             vals = {"scan_point": r["index"] + 1, "Ctr": r.get("ctr"), "seed": r.get("seed"),
                     "chains_csv": os.path.basename(r["csv_path"]) if r.get("csv_path") else ""}
             vals.update({f"feed_M{i + 1}": m for i, m in enumerate(r["mrs"])})
+            if r.get("scan"):
+                vals.update(scan_parameter=r["scan"].get("label", r["scan"].get("parameter")),
+                            scan_value=float(r["scan"]["value"]))
             vals.update(summ)
             w.writerow(["" if vals.get(c) is None else
                         (f"{vals[c]:.6g}" if isinstance(vals[c], float) else vals[c])
