@@ -178,52 +178,6 @@ def plot_multivariate_parallel_coordinates(ax, polymer_array, n_mons, title=None
     ax.legend(loc='upper right', fontsize='small')
 
 
-# ---------------------------------------------------------------------------
-# Eigenvectors
-# ---------------------------------------------------------------------------
-
-def plot_eigenvectors(ax, eigenvectors, n_mons, title=None):
-    """
-    Bar chart of the primary transition-matrix eigenvectors (v₂ and, for ≥ 3
-    monomers, v₃).  These indicate which monomers drive the dominant
-    non-stationary sequence modes.
-
-    Args:
-        ax:          Matplotlib Axes to draw on.
-        eigenvectors: Sequence of up to two eigenvector arrays
-                      (e.g. [v2_array, v3_array]).
-        n_mons:      Number of distinct monomer types.
-        title:       Optional axes title override.
-    """
-    ax.clear()
-    ax.set_title(title or "Primary Sequence Modes (Eigenvectors)")
-
-    if n_mons < 2:
-        _no_data(ax, 'Requires at least 2 monomers.')
-        return
-
-    labels = [f'M{i + 1}' for i in range(n_mons)]
-    x = np.arange(len(labels))
-    width = 0.35
-
-    ax.bar(x - width / 2, eigenvectors[0][:n_mons], width,
-           label='v₂ (for λ₂)', color='#007ACC')
-    if n_mons >= 3 and len(eigenvectors) > 1:
-        ax.bar(x + width / 2, eigenvectors[1][:n_mons], width,
-               label='v₃ (for λ₃)', color=_mon_color(1))
-
-    ax.axhline(0, color='black', lw=0.8)
-    ax.set_ylabel('Component Value')
-    ax.set_xticks(x)
-    ax.set_xticklabels(labels)
-    ax.legend()
-    ax.grid(axis='y', linestyle='--')
-
-
-# ---------------------------------------------------------------------------
-# Monomer consumption
-# ---------------------------------------------------------------------------
-
 def plot_monomer_consumption(ax, conv_history, amounts_history, n_mons,
                               normalize=True, title=None):
     """
@@ -316,17 +270,43 @@ def plot_sequence_heatmap(ax, polymer_array, num_seqs_to_show, n_mons, title=Non
 
 
 # ---------------------------------------------------------------------------
-# Positional composition heatmap  (replaces plot_mirrored_kde)
+# Composition along the chain: profile (lines) and heatmap
 #
-# The mirrored KDE was misleading for 3+ monomers (runs out of "sides") and
-# its normalisation simplified to smooth_y / total_system_mass — the
-# smooth_total terms cancelled, making the mirroring cosmetic rather than
-# informative.
-#
-# This 2-D heatmap shows gradient structure directly: rows = monomers,
-# columns = normalised position bins, colour = fraction.  Block-like,
-# gradient, and random architectures are immediately distinguishable.
+# The mirrored KDE plots counts against absolute position, so its curves fall
+# off as fewer chains reach long positions and it runs out of "sides" for 3+
+# monomers. These two plots use normalised position and fractions instead:
+# gradient, block-like and random architectures read directly. The Simulator
+# offers the profile; the Analysis tab uses the heatmap for 3+ monomers.
 # ---------------------------------------------------------------------------
+
+def plot_composition_profile(ax, polymer_array, n_mons, num_bins=40, title=None):
+    """
+    Ensemble fraction of each monomer along the chain (normalised position,
+    0 = first unit, 1 = last), one line per monomer, with the overall
+    composition as dotted lines. Unlike the absolute-position density plot it
+    does not fall off with chain length, so a gradient or a block structure
+    reads directly. Works for any number of monomers.
+    """
+    from . import analysis
+    ax.clear()
+    ax.set_title(title or "Composition Along the Chain")
+    if not polymer_array or not any(len(c) > 1 for c in polymer_array):
+        _no_data(ax)
+        return
+    centres, fractions, totals = analysis.composition_profile(polymer_array, n_mons, num_bins)
+    overall = fractions @ totals / max(totals.sum(), 1.0)
+    for i in range(n_mons):
+        col = _mon_color(i)
+        ax.plot(centres, fractions[i], color=col, lw=2, label=f"M{i + 1}")
+        ax.axhline(overall[i], color=col, lw=0.9, ls=":")
+    ax.set_xlim(0, 1)
+    ax.set_ylim(-0.02, 1.02)
+    ax.set_xlabel("Normalised position")
+    ax.set_ylabel("Fraction")
+    ax.legend(ncol=2 if n_mons > 4 else 1, fontsize='small', loc='best',
+              title="dotted: overall", title_fontsize='x-small')
+    ax.grid(True, alpha=0.3)
+
 
 def plot_positional_composition_heatmap(ax, polymer_array, n_mons,
                                          num_bins=50, title=None):
@@ -335,41 +315,27 @@ def plot_positional_composition_heatmap(ax, polymer_array, n_mons,
     Colour encodes the fraction of that monomer at that position.
     """
     ax.clear()
-    ax.set_title(title or "Positional Composition Heatmap")
+    ax.set_title(title or "Composition Along the Chain")
 
     if not polymer_array:
         _no_data(ax)
         return
 
-    matrix = np.zeros((n_mons, num_bins))
-    bin_totals = np.zeros(num_bins)
-
-    for chain in polymer_array:
-        chain_len = len(chain)
-        if chain_len < 2:
-            continue
-        for pos, mid in enumerate(chain):
-            norm_pos = pos / (chain_len - 1)
-            b = min(int(norm_pos * num_bins), num_bins - 1)
-            if 1 <= mid <= n_mons:
-                matrix[mid - 1, b] += 1
-                bin_totals[b] += 1
-
-    safe_totals = np.where(bin_totals > 0, bin_totals, 1)
-    matrix /= safe_totals[np.newaxis, :]
+    from . import analysis
+    _centres, matrix, _totals = analysis.composition_profile(polymer_array, n_mons, num_bins)
 
     im = ax.imshow(
         matrix,
         aspect='auto',
         origin='lower',
-        cmap='RdYlGn_r',
+        cmap='cividis',          # sequential, colour-blind safe
         vmin=0, vmax=1,
         extent=[0, 1, 0.5, n_mons + 0.5],
         interpolation='nearest',
     )
 
-    cbar = ax.get_figure().colorbar(im, ax=ax, fraction=0.046, pad=0.04)
-    cbar.set_label("Fraction", fontsize=9)
+    ax.get_figure().colorbar(im, ax=ax, fraction=0.046, pad=0.04)   # 0-1: fraction
+    ax.grid(False)               # style grid lines would cut through the cells
 
     ax.set_yticks(range(1, n_mons + 1))
     ax.set_yticklabels([f"M{i + 1}" for i in range(n_mons)], fontsize=9)

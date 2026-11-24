@@ -233,6 +233,36 @@ def get_local_composition_data(polymer_array: list, num_bins: int = 100) -> pd.D
     return local_composition
 
 
+def composition_profile(polymer_array: list, n_mons: int, num_bins: int = 40):
+    """
+    Ensemble composition along the chain.
+
+    Each unit is placed at its normalised position i / (L - 1) (0 = first unit,
+    1 = last), so chains of every length contribute to every bin; chains of
+    one unit are skipped. Returns ``(centres, fractions, units_per_bin)`` with
+    ``fractions[m, b]`` the fraction of monomer m + 1 among all units in bin b
+    (columns sum to 1 wherever the bin holds units).
+    """
+    lengths = np.fromiter((len(c) for c in polymer_array), dtype=np.int64,
+                          count=len(polymer_array))
+    keep = lengths > 1
+    edges = np.linspace(0.0, 1.0, num_bins + 1)
+    centres = (edges[:-1] + edges[1:]) / 2
+    if not keep.any():
+        return centres, np.zeros((n_mons, num_bins)), np.zeros(num_bins)
+    chains = [c for c, k in zip(polymer_array, keep) if k]
+    lens = lengths[keep]
+    mons = np.concatenate([np.asarray(c, dtype=np.int64) for c in chains])
+    pos = np.concatenate([np.arange(n) / (n - 1) for n in lens])
+    b = np.minimum((pos * num_bins).astype(np.int64), num_bins - 1)
+    ok = (mons >= 1) & (mons <= n_mons)
+    counts = np.zeros((n_mons, num_bins))
+    np.add.at(counts, (mons[ok] - 1, b[ok]), 1.0)
+    totals = counts.sum(axis=0)
+    fractions = counts / np.where(totals > 0, totals, 1.0)
+    return centres, fractions, totals
+
+
 def calculate_cmm(polymer_array: list) -> dict:
     """Centre-of-mass metric: mean normalised position per monomer."""
     pos_df = get_normalized_positional_data(polymer_array)

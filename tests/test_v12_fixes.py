@@ -115,3 +115,40 @@ def test_analysis_csv_export_carries_provenance(app, win, monkeypatch, tmp_path)
     meta = json.loads((tmp_path / "analysis_sequences.meta.json").read_text())
     assert meta["blocks"][0]["dp"] == 30 and "Analysis tab" in meta["exported_from"]
     assert recipe_io.read_chains_csv(str(tmp_path / "analysis_sequences.csv")) == win.loaded_polymers
+
+
+# --- composition along the chain ---------------------------------------------
+
+def test_composition_profile_reads_a_diblock_and_sums_to_one():
+    from compositional_suite import analysis
+    chains = [[1] * 10 + [2] * 10] * 50 + [[1] * 5 + [2] * 5] * 50
+    centres, frac, totals = analysis.composition_profile(chains, 2, num_bins=10)
+    assert np.allclose(frac.sum(axis=0), 1.0)
+    assert frac[0, 0] == 1.0 and frac[0, -1] == 0.0      # A at the start, B at the end
+    assert totals.sum() == sum(len(c) for c in chains)
+
+
+def test_composition_profile_matches_the_old_heatmap_loop():
+    from compositional_suite import analysis
+    rng = np.random.default_rng(0)
+    chains = [list(rng.integers(1, 4, size=int(n))) for n in rng.integers(1, 60, size=200)]
+    _c, frac, _t = analysis.composition_profile(chains, 3, num_bins=25)
+    m = np.zeros((3, 25)); tot = np.zeros(25)
+    for ch in chains:
+        if len(ch) < 2:
+            continue
+        for i, mid in enumerate(ch):
+            b = min(int(i / (len(ch) - 1) * 25), 24)
+            m[mid - 1, b] += 1; tot[b] += 1
+    assert np.allclose(frac, m / np.where(tot > 0, tot, 1))
+
+
+def test_position_plot_selector(app, win):
+    win.n_chains_spin.setValue(200)
+    win.block_len_spin.setValue(30)
+    _run_first_block(app, win)
+    assert win.ax_pos_density.get_title() == "Composition Along the Chain"
+    assert win.ax_pos_density.get_xlim() == (0.0, 1.0)
+    win.position_plot_combo.setCurrentIndex(1)
+    assert win.ax_pos_density.get_title() == "Monomer Positional Density"
+    assert win._gather_simulator_recipe()["ui"]["position_plot"].startswith("Monomer density")

@@ -607,7 +607,7 @@ class CompositionalSuiteApp(QMainWindow):
             "<li><b>Simulator</b> — set reactivity ratios, feed and Ctr, then "
             "<i>Polymerize</i> one or more blocks. Optionally goal-seek a target "
             "dispersity (Đ).</li>"
-            "<li><b>Analysis</b> — PDI, composition, run-length, eigen and SD "
+            "<li><b>Analysis</b> — dispersity, composition, run lengths, descriptors and SD "
             "metrics. Updates automatically after every simulation block; you "
             "can also load a chain CSV directly.</li>"
             "<li><b>3D Descriptor Space</b> — map ensembles into (κ*, ⟨L⟩, U) "
@@ -1170,6 +1170,29 @@ class CompositionalSuiteApp(QMainWindow):
 
         self.controls_layout.addWidget(group_box)
 
+    _POSITION_PLOTS = ("Composition along chain", "Monomer density (absolute position)")
+
+    def _draw_position_plot(self, polymer_arrays, n_mons):
+        """Draws the Simulator's positional panel in the selected form."""
+        if self.position_plot_combo.currentIndex() == 1:
+            plotting.plot_mirrored_kde(self.ax_pos_density, polymer_arrays, n_mons)
+        else:
+            plotting.plot_composition_profile(self.ax_pos_density, polymer_arrays, n_mons)
+
+    def trigger_position_plot_update(self):
+        """Redraws the positional panel when its selector changes."""
+        if self.engine and self.engine.polymerArray and self.is_initialized:
+            self._draw_position_plot([p.asArray() for p in self.engine.polymerArray],
+                                     self.engine.N_MONs)
+            self.sim_canvas.draw()
+        else:
+            self.ax_pos_density.set_title(self._position_plot_title())
+            self.sim_canvas.draw()
+
+    def _position_plot_title(self):
+        return ("Monomer Positional Density" if self.position_plot_combo.currentIndex() == 1
+                else "Composition Along the Chain")
+
     def create_log_export_group(self):
         group_box = QGroupBox("3. Log, Export & Reset")
         layout = QVBoxLayout(group_box)
@@ -1179,6 +1202,19 @@ class CompositionalSuiteApp(QMainWindow):
             self.trigger_consumption_plot_update
         )
         layout.addWidget(self.show_absolute_consumption_check)
+
+        pos_row = QHBoxLayout()
+        pos_row.addWidget(QLabel("Position plot:"))
+        self.position_plot_combo = QComboBox()
+        self.position_plot_combo.addItems(list(self._POSITION_PLOTS))
+        self.position_plot_combo.setToolTip(
+            "Composition along chain: fraction of each monomer at each normalised "
+            "position (0 = first unit, 1 = last), for any number of monomers.\n"
+            "Monomer density: counts against absolute position; the curves fall off "
+            "where fewer chains are long enough to reach.")
+        self.position_plot_combo.currentIndexChanged.connect(self.trigger_position_plot_update)
+        pos_row.addWidget(self.position_plot_combo, 1)
+        layout.addLayout(pos_row)
 
         self.log_text = QTextEdit()
         self.log_text.setReadOnly(True)
@@ -1738,7 +1774,7 @@ class CompositionalSuiteApp(QMainWindow):
         self.setup_plot_layout()
         self.ax_consumption.set_title("Monomer Consumption")
         self.ax_composition.set_title("Normalized Monomer Occurrence")
-        self.ax_pos_density.set_title("Monomer Positional Density")
+        self.ax_pos_density.set_title(self._position_plot_title())
         self.ax_heatmap.set_title("Sequence Visualization")
         self.ax_kde_top.set_title("Binary cone of heterogeneity")
         self.sim_fig.subplots_adjust(left=0.07, right=0.94, top=0.95, bottom=0.08)
@@ -1960,7 +1996,7 @@ class CompositionalSuiteApp(QMainWindow):
 
     def update_analytics_and_plots(self, conv_hist, amounts_hist):
         """
-        Recalculates PDI / eigenvalue metrics and redraws all simulator-tab plots.
+        Recalculates dispersity and descriptor metrics and redraws all simulator-tab plots.
 
         Called after each block completes.  Reads the current polymer ensemble
         from ``self.engine`` and refreshes all five plot panels.
@@ -1982,7 +2018,7 @@ class CompositionalSuiteApp(QMainWindow):
             self.ax_consumption, conv_hist, amounts_hist,
             self.engine.N_MONs, normalize=not show_absolute,
         )
-        plotting.plot_mirrored_kde(self.ax_pos_density, polymer_arrays, self.engine.N_MONs)
+        self._draw_position_plot(polymer_arrays, self.engine.N_MONs)
         plotting.plot_sequence_heatmap(self.ax_heatmap, polymer_arrays, 40, self.engine.N_MONs)
 
         occurrence_history = analysis.calculate_monomer_occurrence(
@@ -2164,8 +2200,9 @@ class CompositionalSuiteApp(QMainWindow):
             self.save_ax_as_svg(self.ax_consumption,
                                 os.path.join(directory, "1_consumption.svg"))
             self.save_kde_grid_as_svg(os.path.join(directory, "2_count_dist.svg"))
-            self.save_ax_as_svg(self.ax_pos_density,
-                                os.path.join(directory, "3_positional_density.svg"))
+            pos_name = ("3_positional_density.svg" if self.position_plot_combo.currentIndex() == 1
+                        else "3_composition_along_chain.svg")
+            self.save_ax_as_svg(self.ax_pos_density, os.path.join(directory, pos_name))
             self.save_ax_as_svg(self.ax_heatmap,
                                 os.path.join(directory, "4_sequence_viz.svg"))
             self.save_ax_as_svg(self.ax_composition,
@@ -2850,11 +2887,15 @@ class CompositionalSuiteApp(QMainWindow):
 
             # Fig 1: Positional
             self.analysis_fig1.clear()
-            gs1 = self.analysis_fig1.add_gridspec(2, 2, hspace=0.4)
+            gs1 = self.analysis_fig1.add_gridspec(2, 2, hspace=0.4,
+                                                  wspace=0.45 if n_mons >= 3 else 0.2)
             ax_p1 = self.analysis_fig1.add_subplot(gs1[0, 0])
             ax_p2 = self.analysis_fig1.add_subplot(gs1[0, 1])
             ax_p3 = self.analysis_fig1.add_subplot(gs1[1, :])
-            plotting.plot_mirrored_kde(ax_p1, self.loaded_polymers, n_mons)
+            if n_mons >= 3:      # the mirrored layout has only two sides
+                plotting.plot_positional_composition_heatmap(ax_p1, self.loaded_polymers, n_mons)
+            else:
+                plotting.plot_mirrored_kde(ax_p1, self.loaded_polymers, n_mons)
             hist_data, mon_fr = analysis.get_normalized_positional_histogram_data(
                 self.loaded_polymers, 60, True
             )
@@ -3743,7 +3784,8 @@ class CompositionalSuiteApp(QMainWindow):
             ui = {"tab": "simulator", "next_block": block,
                   "retain_monomers": self.retain_monomers_checkbox.isChecked(),
                   "show_absolute_consumption":
-                      self.show_absolute_consumption_check.isChecked()}
+                      self.show_absolute_consumption_check.isChecked(),
+                  "position_plot": self.position_plot_combo.currentText()}
             return recipe_io.build_recipe(self._engine_global_setup(), blocks, ui)
         ui = {
             "tab": "simulator",
@@ -3753,6 +3795,7 @@ class CompositionalSuiteApp(QMainWindow):
             },
             "retain_monomers": self.retain_monomers_checkbox.isChecked(),
             "show_absolute_consumption": self.show_absolute_consumption_check.isChecked(),
+            "position_plot": self.position_plot_combo.currentText(),
         }
         return recipe_io.build_recipe(self._simulator_global_setup(), [block], ui)
 
@@ -3797,6 +3840,8 @@ class CompositionalSuiteApp(QMainWindow):
         self.show_absolute_consumption_check.setChecked(
             bool(ui.get("show_absolute_consumption", False))
         )
+        if ui.get("position_plot") in self._POSITION_PLOTS:
+            self.position_plot_combo.setCurrentText(ui["position_plot"])
         if len(blocks) > 1:
             self.log(f"Note: recipe defines {len(blocks)} blocks; the Simulator "
                      "loaded the first as the next-block setup. Use the Batch tab "
