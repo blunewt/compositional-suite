@@ -24,7 +24,7 @@ _MAX_ROWS_SHOWN = 3000
 _DATASET_LABELS = {
     "own_curated": "Own curated (shipped)",
     "textbook_table_6_1": "Textbook Table 6.1 (local)",
-    "polymer_handbook": "Polymer Handbook (local)",
+    "polymer_handbook": "Polymer Handbook selection (shipped)",
 }
 _SOURCE_NOTE = (
     "Values are reported as published; reactivity ratios depend on temperature, "

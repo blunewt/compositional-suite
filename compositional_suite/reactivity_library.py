@@ -2,7 +2,9 @@
 reactivity_library.py
 ---------------------
 Read-only access to the reactivity-ratio library: the shipped file
-(``compositional_suite/data/reactivity_ratios.csv``, the authors' curated table)
+(``compositional_suite/data/reactivity_ratios.csv``: the authors' curated table,
+dataset ``own_curated``, and a selection of Polymer Handbook determinations
+for key monomers with high-confidence DOIs, dataset ``polymer_handbook``)
 plus any local add-on files in the user library folder
 (``~/.compositional_suite/libraries/*.csv``, or ``$COMPOSITIONAL_SUITE_LIBRARY_DIR``) in the
 same CSV format. Add-on files stay on the user's computer.
@@ -39,10 +41,12 @@ DATA_FILE = "reactivity_ratios.csv"
 
 REQUIRED_COLUMNS = ("id", "monomer_1", "monomer_2", "r1", "r2", "usable", "dataset")
 
-# Preference order when proposing a default entry for a pair.
+# Preference order when proposing a default entry for a pair. The curated
+# rows come first, so Handbook rows (shipped since 1.1.0) only supply defaults
+# for pairs the curated table does not cover: every 1.0 default is unchanged.
 DATASET_PRIORITY = {
-    "polymer_handbook": 0,       # Polymer Handbook table, if added as a library file
-    "own_curated": 1,            # the shipped curated library
+    "own_curated": 0,            # the authors' curated table (shipped)
+    "polymer_handbook": 1,       # Polymer Handbook selection (shipped) or a local add-on
     "textbook_table_6_1": 2,
     "legacy_reference": 3,
 }
@@ -51,6 +55,7 @@ SOFT_FLAGS = {
     "possible_autofill_doi", "same_values_as_other_reference",
     "atypical_value_check_source", "source_internal_inconsistency",
     "name_abbr_mismatch", "unsourced_rounded", "name_ocr_corrected",
+    "ci_differs_in_mirrored_copy",
 }
 REFERENCE_TEMPERATURE_C = 60.0
 
@@ -342,8 +347,8 @@ def _preference(pe: PairEntry):
     t = e.temperature_value()
     return (
         not e.usable,
-        any(f in SOFT_FLAGS for f in e.flags),
         DATASET_PRIORITY.get(e.dataset, 9),
+        any(f in SOFT_FLAGS for f in e.flags),
         _relative_ci(e),                     # most precise determination first
         abs(t - REFERENCE_TEMPERATURE_C) if t is not None else 1e3,
         not bool(e.doi),
@@ -356,8 +361,9 @@ def default_entry(monomer_a: str, monomer_b: str, path: Optional[str] = None):
     The entry proposed by default for a pair, or None.
 
     Policy (documented in docs/REACTIVITY_LIBRARY.md): usable rows only;
-    rows without quality flags before flagged ones; then the narrowest
-    reported 95% intervals (relative to r), then rows with a DOI.
+    curated rows before Handbook rows; within each, rows without quality
+    flags before flagged ones, then the narrowest reported 95% intervals
+    (relative to r), the temperature nearest 60 °C, then rows with a DOI.
     It is a starting point, not a recommendation of the 'best' value.
     """
     entries = pair_entries(monomer_a, monomer_b, path=path)

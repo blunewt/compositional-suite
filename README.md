@@ -180,8 +180,10 @@ three dots next to the file, and choose *Keep*, then *Keep anyway*.
 
 ## Reactivity-ratio library
 
-The program ships a curated reactivity-ratio library compiled from the primary
-literature (128 determinations for 47 monomers, each with its reference). Browse it under
+The program ships a reactivity-ratio library with 544 determinations for 58
+monomers, each with its primary reference: 128 curated by the authors and 416
+from the Polymer Handbook table for 24 key monomers (high-confidence DOIs only).
+Browse it under
 **Help → Reactivity Ratio Library**; fill r_ij with **From library…**; add
 your own tables locally with **Add library file…**. Details:
 [`docs/REACTIVITY_LIBRARY.md`](docs/REACTIVITY_LIBRARY.md).

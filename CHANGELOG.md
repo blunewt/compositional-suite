@@ -22,8 +22,20 @@ Batch Simulator
 - The batch plot shows the instantaneous incorporation over 2 % conversion
   windows, coloured by scan point with a labelled colour bar. It previously
   interpolated per-step values that jumped between 0 and 1.
+- *Export plot data (Excel)* names every scan point and its scanned value
+  and exports the plotted windows, the per-step occurrence and the summary on
+  separate sheets (all points of a non-feed scan were labelled with the same feed).
 - Parallel workers are started with "spawn" on every platform (forking the
   multi-threaded GUI on Linux could deadlock).
+
+Reactivity-ratio library
+- 416 determinations from the Polymer Handbook table added for 24 key monomers
+  (styrene, MMA, acrylonitrile, vinyl acetate, vinyl chloride, butadiene, ...),
+  only rows whose primary reference has a high-confidence DOI: 544 entries for
+  58 monomers and 211 pairs (was 128, 47 and 68). New monomers include
+  acrylonitrile, butadiene, isoprene, vinyl chloride and vinylidene chloride.
+- Curated entries rank before Handbook entries, so the default for every pair
+  of 1.0 is unchanged. Selection rules: docs/REACTIVITY_LIBRARY.md.
 
 RAFT agents
 - *From RAFT agent…* (Simulator, Chain Transfer) fills the per-monomer Ctr from
