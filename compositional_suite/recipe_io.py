@@ -53,6 +53,11 @@ entry its Ctr came from (record only; ``ctr`` holds the values).
 ``r_values`` may also be the string ``"library"``: the matrix is then built
 from ``monomer_names`` with the library's default entry for every pair.
 
+A block may list ``snapshots``: conversions (%) below its ``conversion`` at
+which the ensemble is also kept, e.g. ``"snapshots": [50, 70, 90]``. The
+command line writes each as ``chains_block<b>_at<x>pct.csv``; it is the
+ensemble of the same recipe stopped at that conversion.
+
 Version history
 ~~~~~~~~~~~~~~~
 * 1 - engine 1.x; dispersity set by a unitless chain-transfer probability
@@ -304,6 +309,12 @@ def validate_recipe(recipe: dict) -> dict:
             raise ValueError(f"blocks[{i}].dp must be >= 1.")
         if not (isinstance(b["conversion"], (int, float)) and 0 < b["conversion"] <= 100):
             raise ValueError(f"blocks[{i}].conversion must be in (0, 100].")
+        snaps = b.get("snapshots")
+        if snaps is not None and (
+                not isinstance(snaps, list)
+                or not all(isinstance(x, (int, float)) and 0 < x < b["conversion"] for x in snaps)):
+            raise ValueError(f"blocks[{i}].snapshots must be a list of conversions (%) "
+                             f"between 0 and the block's conversion ({b['conversion']}).")
 
     return recipe
 

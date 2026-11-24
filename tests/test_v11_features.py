@@ -407,3 +407,55 @@ def test_batch_scan_goes_to_the_descriptor_space(app, win, tmp_path):
     assert sum(len(v) for v in groups.values()) == before + 3
     newest = [g for g, files in groups.items() if any(n.startswith("Feed of M1 (%) = ") for n in files)]
     assert newest, list(groups.items())[:1]
+
+
+# --- WP6: conversion snapshots ----------------------------------------------------
+
+def test_snapshots_do_not_change_a_seeded_run_and_match_a_stopped_run():
+    def run(conv, snaps=None, seed=5):
+        e = se.SimulationEngine({"N_MONs": 2, "N_CHAINs": 2000, "R_values": [[0.29], [0.02]],
+                                 "Ctr": 20.0, "seed": seed})
+        e.initialize_chains([35, 65], 100, conv, snapshots=snaps)
+        return e
+    plain, snapped = run(95), run(95, [50, 80])
+    assert [p.asArray() for p in plain.polymerArray] == [p.asArray() for p in snapped.polymerArray]
+    assert [round(s["conversion"]) for s in snapped.snapshots] == [50, 80]
+    assert snapped.block_history[0]["snapshots"] == [50.0, 80.0]
+    assert "snapshots" not in plain.block_history[0]
+    stopped = run(50, seed=9)
+    a = analysis.calculate_pdi(snapped.snapshots[0]["chains"])
+    b = analysis.calculate_pdi([p.asArray() for p in stopped.polymerArray])
+    assert a["Mn_DP"] == pytest.approx(b["Mn_DP"], abs=0.5)
+    assert a["PDI"] == pytest.approx(b["PDI"], abs=0.03)
+
+
+def test_cli_writes_snapshot_files(tmp_path):
+    from compositional_suite import headless
+    recipe = {"schema_version": 2,
+              "global": {"n_monomers": 2, "n_chains": 300, "r_values": [[0.5], [0.5]],
+                         "ctr": 10.0, "seed": 3},
+              "blocks": [{"mrs": [50, 50], "dp": 40, "conversion": 90, "snapshots": [30, 60]}]}
+    recipe_io.validate_recipe(recipe)
+    eng, _st, _chains, _p = headless.run_from_recipe(recipe, str(tmp_path))
+    files = sorted(p.name for p in tmp_path.glob("chains_block1_at*pct.csv"))
+    assert files == ["chains_block1_at30pct.csv", "chains_block1_at60pct.csv"]
+    meta = json.loads((tmp_path / "chains_block1_at30pct.meta.json").read_text())
+    assert meta["snapshot"]["requested"] == 30 and meta["blocks"][0]["conversion"] == pytest.approx(30, abs=0.5)
+    bad = json.loads(json.dumps(recipe)); bad["blocks"][0]["snapshots"] = [95]
+    with pytest.raises(ValueError):
+        recipe_io.validate_recipe(bad)
+
+
+def test_simulator_snapshots_go_to_the_descriptor_space(app, win):
+    win.n_chains_spin.setValue(300)
+    win.block_len_spin.setValue(40)
+    win.conv_spin.setValue(90)
+    win.snapshot_edit.setText("30, 60")
+    _run_first_block(app, win)
+    names = [n for files in win.descriptor_space_data.values() for n in files]
+    assert sum(n.endswith(" at 30%") or n.endswith(" at 60%") for n in names) == 2
+    assert "Snapshot at 30.0% conversion" in win.log_text.toPlainText()
+    recipe = win._gather_simulator_recipe()
+    assert recipe["blocks"][0]["snapshots"] == [30.0, 60.0]
+    win.snapshot_edit.setText("95")
+    assert win._parse_snapshots(90.0) is None              # above the block's conversion

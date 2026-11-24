@@ -91,8 +91,10 @@ The main window has four tabs:
    transfer constant Ctr (typed in, taken from published RAFT agents with
    **From RAFT agent…** — see [docs/RAFT_AGENTS.md](docs/RAFT_AGENTS.md) — or
    solved analytically from a target Đ); run single
-   or multi-block polymerisations; watch conversion curves, the composition along
-   the chain and sequence heatmaps update in real time. In target-Đ mode the log
+   or multi-block polymerisations, optionally keeping the ensemble at earlier
+   conversions from the same run (*Also keep at conv.*); watch conversion
+   curves, the composition along the chain and sequence heatmaps update in real
+   time. In target-Đ mode the log
    compares the simulated Đ with the target after block 1.
 2. **Analysis** — load a simulated or externally generated CSV ensemble and
    visualise positional, compositional, and sequence-level metrics, including

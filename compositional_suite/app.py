@@ -197,8 +197,9 @@ class _SimWorker(QThread):
     error = pyqtSignal(str)
 
     def __init__(self, engine, mrs, block_len, conversion, is_first_block,
-                 purge_monomers=False, parent=None):
+                 purge_monomers=False, snapshots=None, parent=None):
         super().__init__(parent)
+        self._snapshots = snapshots
         self._engine = engine
         self._mrs = mrs
         self._block_len = block_len
@@ -210,12 +211,13 @@ class _SimWorker(QThread):
         try:
             if self._is_first_block:
                 result = self._engine.initialize_chains(
-                    self._mrs, self._block_len, self._conversion
+                    self._mrs, self._block_len, self._conversion,
+                    snapshots=self._snapshots,
                 )
             else:
                 result = self._engine.add_new_block(
                     self._mrs, self._block_len, self._conversion,
-                    purge_monomers=self._purge_monomers,
+                    purge_monomers=self._purge_monomers, snapshots=self._snapshots,
                 )
             self.finished.emit(*result)
         except Exception as exc:
@@ -1228,6 +1230,14 @@ class CompositionalSuiteApp(QMainWindow):
         param_layout.addWidget(self.conv_spin, 1, 1)
         param_layout.addWidget(QLabel("Prune DP <:"), 2, 0)
         param_layout.addWidget(self.prune_spin, 2, 1)
+        self.snapshot_edit = QLineEdit()
+        self.snapshot_edit.setPlaceholderText("e.g. 50, 70, 90")
+        self.snapshot_edit.setToolTip(
+            "Conversions (%) below the block's conversion at which the ensemble is also\n"
+            "kept: the same recipe stopped earlier, from one run. Each is added to the\n"
+            "3D Descriptor Space next to the final ensemble.")
+        param_layout.addWidget(QLabel("Also keep at conv. (%):"), 3, 0)
+        param_layout.addWidget(self.snapshot_edit, 3, 1)
         layout.addLayout(param_layout)
 
         # Ctr is indexed by terminal monomer, so it needs one input per monomer
@@ -2189,6 +2199,10 @@ class CompositionalSuiteApp(QMainWindow):
             mrs = [s.value() for s in self.mr_inputs]
             block_len = self.block_len_spin.value()
             conversion = self.conv_spin.value()
+            snapshots = self._parse_snapshots(conversion)
+            if snapshots is None:
+                self._restore_sim_ui()
+                return
 
             if not self.is_initialized:
                 params = {
@@ -2217,7 +2231,7 @@ class CompositionalSuiteApp(QMainWindow):
 
                 self._sim_worker = _SimWorker(
                     self.engine, mrs, block_len, conversion,
-                    is_first_block=True,
+                    is_first_block=True, snapshots=snapshots,
                 )
             else:
                 self.log(f"Polymerizing Block {self.engine.block_num + 1}...")
@@ -2229,7 +2243,7 @@ class CompositionalSuiteApp(QMainWindow):
                 self._sim_worker = _SimWorker(
                     self.engine, mrs, block_len, conversion,
                     is_first_block=False,
-                    purge_monomers=purge,
+                    purge_monomers=purge, snapshots=snapshots,
                 )
 
             self._initial_pdi_data_for_block = initial_pdi_data
@@ -2254,6 +2268,10 @@ class CompositionalSuiteApp(QMainWindow):
                 self._cs_add_simulation_run()
             except Exception as exc:                     # never block the simulator
                 self.log(f"Could not add run to the 3D Descriptor Space: {exc}")
+            try:
+                self._report_snapshots()
+            except Exception as exc:
+                self.log(f"Could not add the conversion snapshots: {exc}")
             if not self.is_initialized:
                 self.is_initialized = True
                 self.polymerize_btn.setText("Polymerize Next Block")
@@ -3557,6 +3575,60 @@ class CompositionalSuiteApp(QMainWindow):
         if self.tabs.currentWidget() is self.descriptor_space_tab:
             self.run_descriptor_space_analysis()
 
+    def _parse_snapshots(self, conversion):
+        """Conversions from the 'Also keep at' field; None (with a message) if invalid."""
+        text = self.snapshot_edit.text().strip()
+        if not text:
+            return []
+        try:
+            values = sorted({float(x) for x in text.replace(";", ",").split(",") if x.strip()})
+        except ValueError:
+            QMessageBox.warning(self, "Snapshots", f"'{text}' is not a list of numbers, "
+                                                   f"e.g. 50, 70, 90.")
+            return None
+        bad = [v for v in values if not 0 < v < conversion]
+        if bad:
+            QMessageBox.warning(self, "Snapshots",
+                                f"Snapshot conversions must lie between 0 and this block's "
+                                f"conversion ({conversion:g}%): {', '.join(f'{b:g}' for b in bad)}.")
+            return None
+        return values
+
+    def _report_snapshots(self):
+        """Logs and adds to the descriptor space the snapshots of the block just run."""
+        eng = self.engine
+        snaps = [sn for sn in eng.snapshots if sn["block"] == eng.block_num]
+        if not snaps:
+            return
+        prune = self.prune_spin.value()
+        if not self.cs_auto_add_check.isChecked() and (eng.block_num <= 1
+                                                        or self._sim_run_group is None):
+            self._sim_run_no += 1                       # no group was opened for this run
+            self._sim_run_group = self._cs_next_default_group()
+        base = self._cs_default_run_name()
+        for sn in snaps:
+            chains = [c for c in sn["chains"] if len(c) >= prune]
+            if not chains:
+                continue
+            d = analysis.calculate_pdi(chains)
+            k = analysis.calculate_kappa_metrics(chains)["kappa_star"]
+            u = analysis.calculate_uncertainty_coefficient(chains)
+            L = analysis.calculate_mean_run_length(chains)
+            self.log(f"Snapshot at {sn['conversion']:.1f}% conversion: DPn {d['Mn_DP']:.1f}, "
+                     f"Đ {d['PDI']:.3f}, κ* {k:+.3f}, U {u:.3f}, ⟨L⟩ {L:.2f}")
+            blocks = [dict(b) for b in eng.block_history[:sn["block"]]]
+            blocks[-1]["conversion"] = round(sn["conversion"], 3)
+            blocks[-1].pop("snapshots", None)
+            meta = recipe_io.build_dataset_metadata(
+                self._engine_global_setup(), blocks,
+                extra={"source": "Compositional Suite Simulator (conversion snapshot)",
+                       "snapshot": {"block": sn["block"], "requested": sn["requested"],
+                                    "conversion": round(sn["conversion"], 3)}})
+            self._cs_add_entry(self._sim_run_group, f"{base} at {sn['requested']:g}%", chains,
+                               {"source": "simulator", "meta": meta,
+                                "run": self._sim_run_no, "block": sn["block"]})
+        self._cs_refresh_table()
+
     def clear_descriptor_space_list(self):
         self.descriptor_space_data.clear()
         self.descriptor_space_info.clear()
@@ -4402,6 +4474,14 @@ class CompositionalSuiteApp(QMainWindow):
             "conversion": self.conv_spin.value(),
             "purge": not self.retain_monomers_checkbox.isChecked(),
         }
+        try:
+            snaps = sorted({float(x) for x in self.snapshot_edit.text().replace(";", ",").split(",")
+                            if x.strip()})
+        except ValueError:
+            snaps = []
+        snaps = [x for x in snaps if 0 < x < block["conversion"]]
+        if snaps:
+            block["snapshots"] = snaps
         if self.is_initialized and self.engine and self.engine.block_history:
             blocks = [{k: v for k, v in b.items() if k != "status"}
                       for b in self.engine.block_history]
@@ -4455,6 +4535,7 @@ class CompositionalSuiteApp(QMainWindow):
             spin.setValue(float(val))
         self.block_len_spin.setValue(int(first["dp"]))
         self.conv_spin.setValue(float(first["conversion"]))
+        self.snapshot_edit.setText(", ".join(f"{x:g}" for x in first.get("snapshots", [])))
 
         ui = recipe.get("ui", {})
         tpdi = ui.get("target_pdi", {})

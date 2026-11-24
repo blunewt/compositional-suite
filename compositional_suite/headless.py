@@ -42,7 +42,9 @@ def run_blocks(params: dict, blocks: list):
     Args:
         params: dict accepted by ``SimulationEngine`` (N_MONs, N_CHAINs,
                 R_values, Ctr).
-        blocks: list of {mrs, dp, conversion, purge} dicts.
+        blocks: list of {mrs, dp, conversion, purge[, snapshots]} dicts; the
+                ensembles at ``snapshots`` (conversions in %) are kept in
+                ``engine.snapshots``.
 
     Returns:
         (engine, statuses, block_plot) where
@@ -57,11 +59,13 @@ def run_blocks(params: dict, blocks: list):
         mrs = list(b["mrs"])
         dp = int(b["dp"])
         conv = float(b["conversion"])
+        snaps = b.get("snapshots")
         if i == 0:
-            conv_hist, amounts_hist, status = eng.initialize_chains(mrs, dp, conv)
+            conv_hist, amounts_hist, status = eng.initialize_chains(mrs, dp, conv,
+                                                                    snapshots=snaps)
         else:
             conv_hist, amounts_hist, status = eng.add_new_block(
-                mrs, dp, conv, purge_monomers=bool(b.get("purge", False))
+                mrs, dp, conv, purge_monomers=bool(b.get("purge", False)), snapshots=snaps
             )
         statuses.append(status)
         block_plot.append(
@@ -325,6 +329,14 @@ def run_from_recipe(recipe: dict, out_dir: str, prune_dp: int = None,
         eng.block_history,
     )
     recipe_io.write_chains_csv(csv_path, chains, metadata=meta)
+    for snap in eng.snapshots:
+        snap_chains = [c for c in snap["chains"] if len(c) >= prune]
+        name = f"chains_block{snap['block']}_at{snap['requested']:g}pct.csv"
+        snap_meta = dict(meta, blocks=[dict(b) for b in eng.block_history[:snap["block"]]],
+                         snapshot={"block": snap["block"], "requested": snap["requested"],
+                                   "conversion": round(snap["conversion"], 3)})
+        snap_meta["blocks"][-1]["conversion"] = round(snap["conversion"], 3)
+        recipe_io.write_chains_csv(os.path.join(out_dir, name), snap_chains, metadata=snap_meta)
     return eng, statuses, chains, csv_path
 
 
@@ -386,6 +398,9 @@ def main(argv=None) -> int:
 
     print(f"Wrote {len(chains)} chains to {csv_path}")
     print(f"Metadata sidecar: {recipe_io.sidecar_path(csv_path)}")
+    if eng.snapshots:
+        print(f"Snapshots: {len(eng.snapshots)} file(s) chains_block*_at*pct.csv "
+              f"(the same recipe stopped at those conversions)")
 
     if not args.quiet and chains:
         # analysis is only imported here (main process), keeping workers light.

@@ -33,6 +33,11 @@ RAFT agents
   See docs/RAFT_AGENTS.md.
 
 Simulator and Analysis
+- *Also keep at conv. (%)*: one run also yields the ensembles at earlier
+  conversions (e.g. 50, 70, 90 %), each the same recipe stopped there. They are
+  logged with DPn, Đ, κ*, U and ⟨L⟩ and added to the 3D Descriptor Space next to
+  the final ensemble. Recipes store them per block (`snapshots`), and the
+  command line writes `chains_block<b>_at<x>pct.csv`. Seeded runs are unchanged.
 - New *Composition along chain* panel (selectable; the previous absolute-position
   density is still available): the fraction of each monomer against normalised
   chain position, for any number of monomers.
