@@ -131,14 +131,20 @@ def test_library_fill_and_browser(app, win, monkeypatch):
     browser.close()
 
 
+def _run_batch(app, win):
+    win.run_batch_simulation()
+    _wait(app, lambda: getattr(win, "_batch_worker", None) is None)
+
+
 def test_batch_scan_sequential(app, win, tmp_path):
     win.n_chains_spin_batch.setValue(80)
     win.num_steps_spin.setValue(2)
     win.parallel_check.setChecked(False)
     win.output_dir_path = str(tmp_path)
-    win.run_batch_simulation()
+    _run_batch(app, win)
     assert len(win.batch_results) == 2
-    assert len(list(tmp_path.glob("*.csv"))) == 2
+    assert len(list(tmp_path.glob("NM*.csv"))) == 2           # one chain file per point
+    assert (tmp_path / "batch_summary.csv").exists()
 
 
 def test_sd_metrics_only_for_two_monomers():

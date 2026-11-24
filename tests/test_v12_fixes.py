@@ -152,3 +152,117 @@ def test_position_plot_selector(app, win):
     win.position_plot_combo.setCurrentIndex(1)
     assert win.ax_pos_density.get_title() == "Monomer Positional Density"
     assert win._gather_simulator_recipe()["ui"]["position_plot"].startswith("Monomer density")
+
+
+# --- Batch tab ----------------------------------------------------------------
+
+def _run_batch(app, win):
+    win.run_batch_simulation()
+    _wait(app, lambda: getattr(win, "_batch_worker", None) is None)
+
+
+def test_batch_defaults_to_target_dispersity_like_the_simulator(app, win, tmp_path):
+    import csv
+    assert win.disp_mode_combo_batch.currentIndex() == 0
+    assert win.target_pdi_spin_batch.value() == pytest.approx(win.target_pdi_spin.value())
+    win.n_chains_spin_batch.setValue(600)
+    win.num_steps_spin.setValue(3)
+    win.parallel_check.setChecked(False)
+    win.output_dir_path = str(tmp_path)
+    _run_batch(app, win)
+    rows = list(csv.DictReader(open(tmp_path / "batch_summary.csv")))
+    assert [r["scan_point"] for r in rows] == ["1", "2", "3"]
+    blocks = [{"dp": b["dp"], "conversion": b["conv"]} for b in win._read_block_recipe()]
+    from compositional_suite import headless
+    expected = headless.resolve_target_dispersity(1.2, blocks)
+    assert all(float(r["Ctr"]) == pytest.approx(expected, rel=1e-5) for r in rows)
+    assert all(abs(float(r["dispersity"]) - 1.2) < 0.05 for r in rows)
+    for key in ("kappa_star", "U", "mean_run_length", "F_M1", "SD_mean"):
+        assert all(r[key] != "" for r in rows), key
+    assert win.batch_summary_table.rowCount() == 3
+    meta = json.loads((tmp_path / "batch_summary.meta.json").read_text())
+    assert meta["recipe"]["ui"]["dispersity"]["mode"] == "target"
+    # each chain file records the target it was made for
+    chain_meta = json.loads(next(tmp_path.glob("NM*.meta.json")).read_text())
+    assert chain_meta["target_dispersity"] == pytest.approx(1.2)
+
+
+def test_batch_ideal_exchange_and_recipe_round_trip(app, win, tmp_path):
+    win.disp_mode_combo_batch.setCurrentIndex(2)
+    assert not win.ctr_spin_batch.isVisibleTo(win) and not win.target_pdi_spin_batch.isVisibleTo(win)
+    recipe = win._gather_batch_recipe()
+    assert recipe["global"]["ctr"] == "ideal"
+    win.disp_mode_combo_batch.setCurrentIndex(1)
+    win._apply_batch_recipe(recipe)
+    assert win.disp_mode_combo_batch.currentIndex() == 2
+    # an old (1.0) batch recipe with only a Ctr opens in Ctr mode
+    recipe["ui"].pop("dispersity"); recipe["global"]["ctr"] = 25.0
+    win._apply_batch_recipe(recipe)
+    assert win.disp_mode_combo_batch.currentIndex() == 1 and win.ctr_spin_batch.value() == 25.0
+
+
+def test_batch_can_be_cancelled(app, win, tmp_path):
+    win.n_chains_spin_batch.setValue(400)
+    win.num_steps_spin.setValue(6)
+    win.parallel_check.setChecked(False)
+    win.output_dir_path = str(tmp_path)
+    win.run_batch_simulation()                          # starts the worker
+    assert win.run_batch_btn.text() == "Cancel Batch"
+    _wait(app, lambda: len(win._batch_run["results"]) >= 1)
+    win.run_batch_simulation()                          # the same button cancels
+    _wait(app, lambda: getattr(win, "_batch_worker", None) is None)
+    assert 1 <= len(win.batch_results) < 6
+    assert win.run_batch_btn.text() == "Run Batch Simulation" and win.run_batch_btn.isEnabled()
+    meta = json.loads((tmp_path / "batch_summary.meta.json").read_text())
+    assert meta["cancelled"] is True and meta["points_completed"] == len(win.batch_results)
+
+
+@pytest.mark.skipif((__import__("os").cpu_count() or 1) < 2, reason="needs 2+ cores")
+def test_batch_parallel_runs_and_cancels(app, win, tmp_path):
+    win.n_chains_spin_batch.setValue(300)
+    win.num_steps_spin.setValue(4)
+    win.parallel_check.setChecked(True)
+    win.output_dir_path = str(tmp_path)
+    _run_batch(app, win)
+    assert [r["index"] for r in win.batch_results] == [0, 1, 2, 3]   # scan order kept
+    assert win.batch_summary_table.rowCount() == 4
+    # cancel straight away: whatever was already running finishes, the rest is dropped
+    win.num_steps_spin.setValue(40)
+    win.run_batch_simulation()
+    win.run_batch_simulation()
+    _wait(app, lambda: getattr(win, "_batch_worker", None) is None, timeout=300)
+    assert len(win.batch_results) < 40
+
+
+def test_occurrence_pairs_with_the_conversion_at_the_end_of_each_step():
+    e, conv, amounts = _history()
+    occ = analysis.calculate_monomer_occurrence(e.initial_monomer_amounts_in_block, amounts)
+    c, o = analysis.align_occurrence(conv, occ)
+    assert len(c) == len(o) == len(conv) - 1 and c[0] == conv[1]
+
+
+def test_batch_plot_and_excel_export_after_a_run(app, win, monkeypatch, tmp_path):
+    pytest.importorskip("openpyxl")
+    import pandas as pd
+    win.n_chains_spin_batch.setValue(200)
+    win.num_steps_spin.setValue(2)
+    win.parallel_check.setChecked(False)
+    win.output_dir_path = str(tmp_path)
+    _run_batch(app, win)
+    assert win.batch_ax.get_lines(), "batch occurrence plot is empty"
+    out = tmp_path / "plot.xlsx"
+    monkeypatch.setattr(QFileDialog, "getSaveFileName", staticmethod(lambda *a, **k: (str(out), "")))
+    win.export_batch_plot_data()
+    assert out.exists() and len(pd.read_excel(out, header=[0, 1], index_col=0).columns) == 4
+
+
+def test_binned_incorporation_is_smooth_and_follows_drift():
+    e, conv, amounts = _history()                       # r = 1/1, 50:50: no drift
+    x, occ = analysis.binned_incorporation(conv, amounts, width=5.0)
+    assert np.allclose(occ.sum(axis=1), 1.0)
+    assert np.all(np.abs(occ[:, 0] - 0.5) < 0.1)        # per-step values would jump 0 ↔ 1
+    g = se.SimulationEngine({"N_MONs": 2, "N_CHAINs": 400, "R_values": [[5.0], [0.2]],
+                             "Ctr": se.IDEAL_EXCHANGE, "seed": 2})
+    c2, a2, _ = g.initialize_chains([50, 50], 60, 99)
+    x2, o2 = analysis.binned_incorporation(c2, a2, width=5.0)
+    assert o2[0, 0] > 0.7 and o2[-1, 0] < 0.2           # M1 first, M2 last

@@ -71,6 +71,70 @@ def run_blocks(params: dict, blocks: list):
 
 
 # ---------------------------------------------------------------------------
+# Per-ensemble summary (one row per batch scan point)
+# ---------------------------------------------------------------------------
+
+def ensemble_summary(chains: list, n_mons: int, with_sd: bool = True) -> dict:
+    """
+    The numbers a batch summary reports for one ensemble: chain count, DPn,
+    dispersity, composition, the descriptors kappa*, U and <L>, and for
+    two-monomer ensembles the structural deviation against the best-matching
+    standard target.
+
+    ``analysis`` (pandas) and ``sd_metrics`` are imported here rather than at
+    module level, so workers that only simulate stay light; a worker process
+    pays the import once.
+    """
+    from . import analysis
+    row = {"n_chains": len(chains)}
+    if not chains:
+        return row
+    pdi = analysis.calculate_pdi(chains)
+    row["DPn"] = float(pdi["Mn_DP"])
+    row["dispersity"] = float(pdi["PDI"])
+    counts = np.bincount(np.concatenate([np.asarray(c, dtype=np.int64) for c in chains]),
+                         minlength=n_mons + 1)[1:n_mons + 1]
+    total = max(int(counts.sum()), 1)
+    for i, c in enumerate(counts):
+        row[f"F_M{i + 1}"] = float(c) / total
+    row["kappa_star"] = float(analysis.calculate_kappa_metrics(chains)["kappa_star"])
+    row["U"] = float(analysis.calculate_uncertainty_coefficient(chains))
+    row["mean_run_length"] = float(analysis.calculate_mean_run_length(chains))
+    if with_sd and n_mons == 2:
+        from . import sd_metrics
+        try:
+            ev = sd_metrics.evaluate(chains)
+        except ValueError as exc:                # e.g. a homopolymer
+            row["SD_note"] = str(exc)
+        else:
+            best = min(ev.targets.values(), key=lambda m: m.sd_mean)
+            row["SD_best_target"] = best.name
+            row["SD_mean"] = float(best.sd_mean)
+            row["SD_frac_excellent"] = float(best.frac_excellent)
+            row["SD_frac_poor"] = float(best.frac_poor)
+            if ev.best_f_Gr is not None:
+                row["SD_best_fGr_scan"] = float(ev.best_f_Gr)
+    return row
+
+
+def resolve_target_dispersity(target_pdi: float, blocks: list) -> float:
+    """
+    Ctr that gives ``target_pdi`` for block 1 (closed-form dispersity law), as
+    the Simulator does. Raises ValueError when the target lies at or below the
+    Poisson floor for that block.
+    """
+    b0 = blocks[0]
+    ctr = simulation_engine.ctr_for_target_dispersity(
+        float(target_pdi), float(b0["dp"]), float(b0["conversion"]))
+    if ctr is None:
+        floor = simulation_engine.dispersity_floor(float(b0["dp"]), float(b0["conversion"]))
+        raise ValueError(f"target dispersity {target_pdi:.3f} is unreachable for block 1 "
+                         f"(DP {b0['dp']}, {b0['conversion']}% conversion): the narrowest "
+                         f"possible is {floor:.4f}")
+    return float(ctr)
+
+
+# ---------------------------------------------------------------------------
 # Parallel batch worker (picklable, runs in a subprocess)
 # ---------------------------------------------------------------------------
 
@@ -90,6 +154,10 @@ def run_batch_point(task: dict) -> dict:
         prune_dp       – minimum DP for export
         output_dir     – where to write the CSV (or None to skip writing)
         index          – 0-based scan index (echoed back for ordering)
+        target_pdi     – optional: solve Ctr for this block-1 dispersity
+                         (overrides params["Ctr"])
+        summary        – optional (default True): compute ``ensemble_summary``
+        with_sd        – optional (default True): include SD in the summary
     """
     params = dict(task["params"])  # copy so we can mutate the seed per-task
     blocks = task["blocks"]
@@ -117,6 +185,11 @@ def run_batch_point(task: dict) -> dict:
             nb["mrs"] = scan_mrs
         eff_blocks.append(nb)
 
+    target_pdi = task.get("target_pdi")
+    if target_pdi is not None:
+        params["Ctr"] = resolve_target_dispersity(target_pdi, eff_blocks)
+        ctr = params["Ctr"]
+
     eng, statuses, block_plot = run_blocks(params, eff_blocks)
 
     conv_hist, amounts_hist, initial_amounts = block_plot[scan_block_idx]
@@ -136,9 +209,15 @@ def run_batch_point(task: dict) -> dict:
              "r_sources": task.get("r_sources")},
             [dict(b) for b in eng.block_history],
             extra={"scan_block": scan_block_idx + 1,
-                   "scan_mrs": [round(m, 2) for m in scan_mrs]},
+                   "scan_mrs": [round(m, 2) for m in scan_mrs],
+                   **({"target_dispersity": float(target_pdi)}
+                      if target_pdi is not None else {})},
         )
         recipe_io.write_chains_csv(csv_path, chains, metadata=meta)
+
+    summary = None
+    if task.get("summary", True):
+        summary = ensemble_summary(chains, n_mons, with_sd=task.get("with_sd", True))
 
     return {
         "index": task.get("index", 0),
@@ -149,7 +228,48 @@ def run_batch_point(task: dict) -> dict:
         "statuses": statuses,
         "n_exported": len(chains),
         "csv_path": csv_path,
+        "ctr": recipe_io.ctr_to_json(ctr),
+        "seed": effective_seed,
+        "summary": summary,
     }
+
+
+_SUMMARY_TAIL = ("n_chains", "DPn", "dispersity")
+_SUMMARY_DESCRIPTORS = ("kappa_star", "U", "mean_run_length")
+_SUMMARY_SD = ("SD_best_target", "SD_mean", "SD_frac_excellent", "SD_frac_poor",
+               "SD_best_fGr_scan", "SD_note")
+
+
+def write_batch_summary(path: str, results: list, n_mons: int, metadata: dict = None) -> list:
+    """
+    Writes one CSV row per scan point (in scan order) and, with ``metadata``,
+    a ``.meta.json`` sidecar holding the batch recipe. Returns the column names.
+    """
+    import csv
+    import json
+    rows = sorted(results, key=lambda r: r["index"])
+    cols = (["scan_point"] + [f"feed_M{i + 1}" for i in range(n_mons)] + ["Ctr", "seed"]
+            + list(_SUMMARY_TAIL) + [f"F_M{i + 1}" for i in range(n_mons)]
+            + list(_SUMMARY_DESCRIPTORS))
+    if any(any(k in (r.get("summary") or {}) for k in _SUMMARY_SD) for r in rows):
+        cols += list(_SUMMARY_SD)
+    cols.append("chains_csv")
+    with open(path, "w", newline="", encoding="utf-8") as f:
+        w = csv.writer(f)
+        w.writerow(cols)
+        for r in rows:
+            summ = r.get("summary") or {}
+            vals = {"scan_point": r["index"] + 1, "Ctr": r.get("ctr"), "seed": r.get("seed"),
+                    "chains_csv": os.path.basename(r["csv_path"]) if r.get("csv_path") else ""}
+            vals.update({f"feed_M{i + 1}": m for i, m in enumerate(r["mrs"])})
+            vals.update(summ)
+            w.writerow(["" if vals.get(c) is None else
+                        (f"{vals[c]:.6g}" if isinstance(vals[c], float) else vals[c])
+                        for c in cols])
+    if metadata:
+        with open(recipe_io.sidecar_path(path), "w", encoding="utf-8") as jf:
+            json.dump(metadata, jf, indent=2)
+    return cols
 
 
 # ---------------------------------------------------------------------------

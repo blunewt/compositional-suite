@@ -545,7 +545,9 @@ def plot_monomer_occurrence(ax, conv_history, occurrence_history, n_mons, title=
     ax.clear()
     ax.set_title(title or "Normalised Monomer Occurrence")
 
-    min_len = min(len(conv_history), len(occurrence_history))
+    from . import analysis
+    conv_history, occurrence_history = analysis.align_occurrence(conv_history, occurrence_history)
+    min_len = len(conv_history)
     if min_len <= 1:
         _no_data(ax, 'No data to plot.')
         return

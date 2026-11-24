@@ -489,6 +489,56 @@ def calculate_monomer_occurrence(initial_amounts: list,
     return occurrence_history
 
 
+def align_occurrence(conv_history, occurrence_history):
+    """
+    Pairs each occurrence row with its conversion. Row k of
+    ``calculate_monomer_occurrence`` is the step from history row k to k + 1,
+    so it belongs to the conversion reached at the end of that step,
+    ``conv_history[k + 1]``. Histories of equal length (legacy callers that
+    prepended the start row) are paired one to one.
+
+    Returns (conversion, occurrence) as numpy arrays of equal length.
+    """
+    conv = np.asarray(conv_history, dtype=float)
+    occ = np.asarray(occurrence_history, dtype=float)
+    if len(occ) == len(conv) - 1:
+        conv = conv[1:]
+    n = min(len(conv), len(occ))
+    return conv[:n], occ[:n]
+
+
+def binned_incorporation(conv_history, amounts_history, width: float = 2.0):
+    """
+    Fraction of each monomer among the units added in each conversion window
+    of ``width`` percent: (window centres, fractions[window, monomer]).
+
+    Unlike the per-step occurrence (a handful of units per step, so values
+    jump between 0 and 1), this integrates the consumption over a window and
+    gives the smooth instantaneous incorporation used in the manuscript.
+    Windows in which nothing was consumed are dropped.
+    """
+    conv = np.asarray(conv_history, dtype=float)
+    amounts = np.asarray(amounts_history, dtype=float)
+    if conv.size < 2 or amounts.ndim != 2 or len(amounts) != len(conv):
+        return np.array([]), np.empty((0, amounts.shape[-1] if amounts.ndim == 2 else 0))
+    order = np.argsort(conv, kind="stable")
+    conv, amounts = conv[order], amounts[order]
+    keep = np.r_[True, np.diff(conv) > 0]
+    conv, amounts = conv[keep], amounts[keep]
+    consumed = amounts[0] - amounts                    # cumulative per monomer
+    edges = np.arange(conv[0], conv[-1] + width, width)
+    if len(edges) < 2:
+        return np.array([]), np.empty((0, amounts.shape[1]))
+    edges[-1] = min(edges[-1], conv[-1])
+    cum = np.column_stack([np.interp(edges, conv, consumed[:, i])
+                           for i in range(amounts.shape[1])])
+    added = np.diff(cum, axis=0)
+    tot = added.sum(axis=1)
+    ok = tot > 0
+    centres = ((edges[:-1] + edges[1:]) / 2)[ok]
+    return centres, added[ok] / tot[ok, None]
+
+
 def calculate_run_lengths(polymer_array: list, monomer_id: int):
     """Run-length distribution for one monomer across all chains."""
     run_lengths = []
