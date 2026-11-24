@@ -473,6 +473,45 @@ def write_chains_csv(path: str, chains: list, metadata: dict = None,
             json.dump(metadata, jf, indent=2)
 
 
+def read_dataset_metadata(csv_path: str):
+    """
+    Returns the provenance metadata of a chain CSV, or None if it has none.
+
+    The ``.meta.json`` sidecar is preferred (it holds the full record); without
+    it, the ``# key=value`` header lines written by :func:`write_chains_csv`
+    are parsed instead.
+    """
+    side = sidecar_path(csv_path)
+    if os.path.isfile(side):
+        try:
+            with open(side, "r", encoding="utf-8") as jf:
+                meta = json.load(jf)
+            if isinstance(meta, dict):
+                return meta
+        except (OSError, ValueError):
+            pass
+    meta = {}
+    try:
+        with open(csv_path, "r", encoding="utf-8") as f:
+            for line in f:
+                if not line.lstrip().startswith("#"):
+                    break
+                body = line.lstrip()[1:].strip()
+                key, sep, value = body.partition("=")
+                if not sep or key.strip() not in _HEADER_KEYS:
+                    continue
+                try:
+                    meta[key.strip()] = json.loads(value)
+                except ValueError:
+                    meta[key.strip()] = value.strip()
+    except OSError:
+        return None
+    if meta:
+        meta.setdefault("format", "compositional_suite-dataset")
+        return meta
+    return None
+
+
 # ---------------------------------------------------------------------------
 # Robust CSV reading
 # ---------------------------------------------------------------------------

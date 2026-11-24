@@ -2,7 +2,7 @@
 
 The program ships a curated library of terminal-model reactivity ratios,
 compiled by the authors from the primary literature: 128 determinations for
-47 monomers (73 monomer pairs), each with its reference (DOI where available).
+47 monomers (68 monomer pairs), each with its reference (DOI where available).
 It includes monomers used in our own work, such as acrylic and methacrylic
 acid, maleic anhydride, saccharin methacrylamide, AMPS, NIPAM and charged
 (meth)acrylates and methacrylamides.

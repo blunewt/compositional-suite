@@ -86,6 +86,15 @@ logging.basicConfig(
 )
 logger = logging.getLogger(__name__)
 
+
+def _tight_layout(fig):
+    """tight_layout without the warning about inset or 3D axes it cannot place
+    (those axes keep their own positions, which is what we want)."""
+    import warnings
+    with warnings.catch_warnings():
+        warnings.filterwarnings("ignore", message=".*not compatible with tight_layout.*")
+        fig.tight_layout()
+
 # ---------------------------------------------------------------------------
 # Named constants 
 # ---------------------------------------------------------------------------
@@ -273,6 +282,7 @@ class CompositionalSuiteApp(QMainWindow):
         # State
         self.loaded_polymers = None
         self.loaded_filename = ""
+        self.loaded_metadata = None      # provenance of the ensemble in the Analysis tab
         self.max_monomers_for_analysis = _MAX_MONOMERS
         self.last_conv_hist = None
         self.last_amounts_hist = None
@@ -1711,6 +1721,9 @@ class CompositionalSuiteApp(QMainWindow):
         self.polymerize_btn.setText("Polymerize First Block")
         self.polymerize_btn.setEnabled(True)
         self.pdi_display.setText("N/A")
+        self.pdi_display.setStyleSheet("")
+        self.pdi_display.setToolTip("")
+        self._target_pdi_for_block1 = None
         self.lambda_display.setText("N/A")
         self.u_display.setText("N/A")
         self.dp_display.setText("N/A")
@@ -1764,11 +1777,13 @@ class CompositionalSuiteApp(QMainWindow):
             # Ctr is a property of the RAFT agent, so it is fixed for the whole
             # synthesis: only block 1 resolves it, later blocks inherit it.
             if not self.is_initialized:
+                self._target_pdi_for_block1 = None
                 if self.target_pdi_check.isChecked():
                     solved = self.find_ctr_for_target_pdi()
                     if solved is None:
                         self._restore_sim_ui()
                         return
+                    self._target_pdi_for_block1 = float(self.target_pdi_spin.value())
                     # Broadcast the solved uniform value across all monomers,
                     # then read back so ctr is always a per-monomer list.
                     self._set_ctr_widgets(solved)
@@ -1850,6 +1865,7 @@ class CompositionalSuiteApp(QMainWindow):
                 # The RAFT agent is chosen once; lock it for later blocks.
                 self._set_ctr_controls_locked(True)
                 self.log("Block 1 complete.")
+                self._report_achieved_dispersity()
             else:
                 self.log(f"Block {self.engine.block_num} complete.")
 
@@ -1899,6 +1915,32 @@ class CompositionalSuiteApp(QMainWindow):
                 self.log("Analysis tab updated with the latest ensemble.")
         finally:
             self._restore_sim_ui()
+
+    # Largest |achieved - target| Đ reported as agreement; beyond it the log and
+    # the Đ field flag the difference (the dispersity law is approximate for
+    # short chains at low conversion).
+    _TARGET_PDI_TOLERANCE = 0.02
+
+    def _report_achieved_dispersity(self):
+        """After block 1 in target-Đ mode: compares the simulated Đ with the target."""
+        target = getattr(self, "_target_pdi_for_block1", None)
+        self.pdi_display.setStyleSheet("")
+        self.pdi_display.setToolTip("")
+        if target is None or not self.engine or not self.engine.polymerArray:
+            return
+        achieved = analysis.calculate_pdi(
+            [p.asArray() for p in self.engine.polymerArray])["PDI"]
+        diff = achieved - target
+        self.log(f"Target Đ = {target:.3f}, simulated Đ = {achieved:.3f} "
+                 f"(difference {diff:+.3f}).")
+        if abs(diff) > self._TARGET_PDI_TOLERANCE:
+            note = (f"The simulated dispersity ({achieved:.3f}) differs from the target "
+                    f"({target:.3f}) by {diff:+.3f}. The dispersity law used to set Ctr "
+                    f"is approximate for short chains and low conversion; adjust the "
+                    f"target or Ctr if the exact value matters.")
+            self.log("NOTE: " + note)
+            self.pdi_display.setStyleSheet("QLineEdit { color: #b35c00; font-weight: bold; }")
+            self.pdi_display.setToolTip(note)
 
     def _on_sim_error(self, message: str):
         """Slot called by ``_SimWorker.error``; shows a critical dialog and restores the UI."""
@@ -2167,11 +2209,16 @@ class CompositionalSuiteApp(QMainWindow):
             n_mons = max(all_mons) if all_mons else 1
             files_written = []
 
-            # 1. Sequences (raw chains)
+            # 1. Sequences (raw chains), with the provenance of the analysed ensemble
             p = os.path.join(directory, "analysis_sequences.csv")
-            with open(p, 'w', newline='') as f:
-                _csv.writer(f).writerows(self.loaded_polymers)
+            meta = dict(self.loaded_metadata) if self.loaded_metadata else {
+                "format": "compositional_suite-dataset",
+                "provenance": "none recorded in the analysed file"}
+            meta.update({"analysed_file": self.loaded_filename,
+                         "exported_from": f"Compositional Suite {__version__}, Analysis tab"})
+            recipe_io.write_chains_csv(p, self.loaded_polymers, metadata=meta)
             files_written.append("analysis_sequences.csv")
+            files_written.append(os.path.basename(recipe_io.sidecar_path(p)))
 
             # 2. Composition per chain
             p = os.path.join(directory, "analysis_composition.csv")
@@ -2503,6 +2550,7 @@ class CompositionalSuiteApp(QMainWindow):
         try:
             self.loaded_polymers = analysis.load_csv_data(path)
             self.loaded_filename = os.path.basename(path)
+            self.loaded_metadata = recipe_io.read_dataset_metadata(path)
             self.loaded_file_label.setText(
                 f"Loaded: {self.loaded_filename}\n({len(self.loaded_polymers)} chains)"
             )
@@ -2513,6 +2561,7 @@ class CompositionalSuiteApp(QMainWindow):
         except Exception as e:
             self.loaded_polymers = None
             self.loaded_filename = ""
+            self.loaded_metadata = None
             self.loaded_file_label.setText("No file loaded.")
             QMessageBox.critical(self, "Error", f"Failed to load or parse CSV file:\n{e}")
             self.log(f"ERROR: Could not load {os.path.basename(path)}.")
@@ -2765,7 +2814,7 @@ class CompositionalSuiteApp(QMainWindow):
         ax3.set_ylabel('⟨SD⟩')
         ax3.set_title('Best-matching structure')
 
-        self.analysis_fig3.tight_layout()
+        _tight_layout(self.analysis_fig3)
         self.analysis_canvas3.draw()
 
     def _on_metrics_error(self, message: str):
@@ -2811,7 +2860,7 @@ class CompositionalSuiteApp(QMainWindow):
             )
             plotting.plot_smoothed_positional_distribution(ax_p2, hist_data, mon_fr)
             plotting.plot_sequence_heatmap(ax_p3, self.loaded_polymers, 40, n_mons)
-            self.analysis_fig1.tight_layout()
+            _tight_layout(self.analysis_fig1)
             self.analysis_canvas1.draw()
 
             # Fig 2: Distributions
@@ -2870,6 +2919,16 @@ class CompositionalSuiteApp(QMainWindow):
             return False
         self.loaded_polymers = polymers
         self.loaded_filename = "Simulated_Transfer.csv"
+        try:
+            setup = self._engine_global_setup()
+            setup["prune_dp"] = prune_dp
+            self.loaded_metadata = recipe_io.build_dataset_metadata(
+                setup, [dict(b) for b in self.engine.block_history],
+                extra={"source": "Compositional Suite Simulator",
+                       "n_blocks_completed": self.engine.block_num})
+        except Exception as exc:                      # provenance must never block analysis
+            logger.warning("Could not record provenance for the transfer: %s", exc)
+            self.loaded_metadata = None
         self.loaded_file_label.setText(
             f"Loaded: Internal Transfer\n({len(polymers)} chains)"
         )
@@ -3252,7 +3311,7 @@ class CompositionalSuiteApp(QMainWindow):
                 self.legend_map[legline] = group_name
                 self.legend_map[legtext] = group_name
 
-            self.descriptor_space_fig.tight_layout()
+            _tight_layout(self.descriptor_space_fig)
             self.descriptor_space_canvas.draw()
             self.log("\n3D Descriptor Space analysis complete.")
 
@@ -3518,7 +3577,7 @@ class CompositionalSuiteApp(QMainWindow):
                 custom_lines, [f'Monomer {k + 1}' for k in range(num_mons)], loc='best'
             )
             self.batch_ax.grid(True)
-            self.batch_fig.tight_layout()
+            _tight_layout(self.batch_fig)
             self.batch_canvas.draw()
 
         except Exception as e:

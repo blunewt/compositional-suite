@@ -444,8 +444,8 @@ def plot_mirrored_kde(ax, polymer_array, n_mons, title=None):
                         label=f'Monomer {monomer_id}')
 
     ax.axhline(0, color='black', lw=0.8)
-    vals = ax.get_yticks()
-    ax.set_yticklabels([f"{abs(x):.3f}" for x in vals])
+    # Mirrored layout: show magnitudes on both sides of the axis.
+    ax.yaxis.set_major_formatter(mticker.FuncFormatter(lambda v, _pos: f"{abs(v):.3f}"))
     ax.set_xlabel("Position in Chain")
     ax.set_ylabel("Relative Density")
     ax.legend(ncol=2 if n_mons > 4 else 1, fontsize='small' if n_mons > 4 else None)

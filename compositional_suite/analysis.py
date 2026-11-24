@@ -436,15 +436,19 @@ def calculate_monomer_occurrence(initial_amounts: list,
     """
     Fraction of each monomer in each consumption step.
 
-    initial_amounts is used only when amounts_history does NOT already contain
-    the t=0 row (legacy callers).  Since simulation_engine now captures t=0 as
-    the first row, callers that pass the engine's history directly will get a
-    correct result without prepending.
+    The engine records the t = 0 amounts as the first row of its history, so
+    ``initial_amounts`` is prepended only when that row is missing (legacy
+    callers). Prepending it twice gave a first step with no consumption and a
+    spurious all-zero first point.
     """
-    if amounts_history is None or amounts_history.size == 0:
+    if amounts_history is None or np.asarray(amounts_history).size == 0:
         return np.array([])
-    initial_amounts_np = np.array(initial_amounts).reshape(1, -1)
-    full_amounts_hist = np.vstack([initial_amounts_np, amounts_history])
+    amounts_history = np.asarray(amounts_history, dtype=float)
+    initial_amounts_np = np.asarray(initial_amounts, dtype=float).reshape(1, -1)
+    if np.allclose(amounts_history[0], initial_amounts_np[0]):
+        full_amounts_hist = amounts_history
+    else:
+        full_amounts_hist = np.vstack([initial_amounts_np, amounts_history])
     consumed_in_steps = -np.diff(full_amounts_hist, axis=0)
     total_consumed_per_step = np.sum(consumed_in_steps, axis=1, keepdims=True)
     occurrence_history = np.divide(
