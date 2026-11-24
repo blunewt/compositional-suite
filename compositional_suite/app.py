@@ -4192,7 +4192,7 @@ class CompositionalSuiteApp(QMainWindow):
                 f"applied. Use the Simulator tab to keep the vector."
             )
             batch_ctr = collapsed
-        # Dispersity mode: as saved by 1.2+, else inferred (older recipes stored
+        # Dispersity mode: as saved by 1.1+, else inferred (older recipes stored
         # only a Ctr; "ideal" means ideal exchange).
         disp = dict(recipe.get("ui", {}).get("dispersity", {}))
         sim_target = recipe.get("ui", {}).get("target_pdi", {})       # a Simulator recipe

@@ -1,4 +1,4 @@
-"""Fixes made for release 1.2.0: occurrence start row, provenance of Analysis
+"""Features and fixes of release 1.1.0: occurrence start row, provenance of Analysis
 exports, and the achieved-versus-target dispersity report."""
 import json
 import time

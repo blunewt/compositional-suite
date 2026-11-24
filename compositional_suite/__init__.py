@@ -16,7 +16,7 @@ Import what you need directly::
 # from here; the About dialog and the Windows executable's file properties read
 # the copyright lines. Placeholders are checked by tools/check_placeholders.py.
 # DTU owns software created by its employees: keep DTU as the copyright holder.
-__version__ = "1.2.0"
+__version__ = "1.1.0"
 __copyright__ = "Copyright \u00a9 2026 Technical University of Denmark"
 __developed_by__ = (f"This version of the software (Compositional Suite {__version__}) was developed by "
                     "Charalampos Sideris, PhD Student, Department of Health Technology, and "

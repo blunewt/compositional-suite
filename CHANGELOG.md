@@ -1,6 +1,6 @@
 # Changelog
 
-## 1.2.0 — unreleased
+## 1.1.0 — unreleased
 
 Batch Simulator
 - Dispersity is set as in the Simulator: a target Đ (now the default; Ctr is

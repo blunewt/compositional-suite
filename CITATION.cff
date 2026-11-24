@@ -9,7 +9,7 @@ authors:
   - family-names: Autzen
     given-names: "Anton A. A."
     affiliation: "Department of Health Technology, Technical University of Denmark"
-version: 1.2.0   # must match the release tag
+version: 1.1.0   # must match the release tag
 license: MIT
 repository-code: "https://github.com/blunewt/compositional-suite"
 # doi: 10.5281/zenodo.XXXXXXX   # add once Zenodo issues the DOI

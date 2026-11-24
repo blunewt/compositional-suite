@@ -261,4 +261,4 @@ please cite the software itself using the metadata in [`CITATION.cff`](CITATION.
 
 [MIT](LICENSE). Copyright © 2026 Technical University of Denmark.
 
-This version of the software (Compositional Suite 1.2.0) was developed by Charalampos Sideris, PhD Student, Department of Health Technology, and Anton A. A. Autzen, Associate Professor, Department of Health Technology.
+This version of the software (Compositional Suite 1.1.0) was developed by Charalampos Sideris, PhD Student, Department of Health Technology, and Anton A. A. Autzen, Associate Professor, Department of Health Technology.
