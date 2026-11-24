@@ -702,7 +702,10 @@ class CompositionalSuiteApp(QMainWindow):
             "added automatically; double-click a name or group to edit it; export "
             "SVG, CSV, all ensembles as one ZIP, or an interactive 3-D HTML.</li>"
             "<li><b>Batch Simulator</b> — sweep a monomer ratio across a block "
-            "recipe; runs in parallel across CPU cores when enabled.</li>"
+            "recipe, with dispersity set as in the Simulator; runs in the "
+            "background (the Run button cancels) and in parallel when enabled. "
+            "A summary table and <i>batch_summary.csv</i> give composition, "
+            "DPn, Đ, κ*, U, ⟨L⟩ and SD per scan point.</li>"
             "</ul>"
 
             "<h4>Recipes</h4>"

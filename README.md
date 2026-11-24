@@ -89,16 +89,21 @@ The main window has four tabs:
 1. **Simulator** — configure reactivity ratios (typed in, or filled from the
    bundled library with **From library…**), monomer feed, and the chain
    transfer constant Ctr (or a target Đ, solved for Ctr analytically); run single
-   or multi-block polymerisations; watch conversion curves and sequence heatmaps
-   update in real time.
+   or multi-block polymerisations; watch conversion curves, the composition along
+   the chain and sequence heatmaps update in real time. In target-Đ mode the log
+   compares the simulated Đ with the target after block 1.
 2. **Analysis** — load a simulated or externally generated CSV ensemble and
    visualise positional, compositional, and sequence-level metrics, including
    **SD Metrics** (see below).
 3. **3D Descriptor Space** — place multiple ensembles in a 3-D (κ*, ⟨L⟩, U)
    descriptor space, adapted from Guzman et al. so that copolymers,
    terpolymers and tetrapolymers share one scale, with three 2-D projections.
-4. **Batch Simulator** — sweep one or two parameters across a grid, running a full
-   simulation at each point. Runs are distributed across CPU cores.
+4. **Batch Simulator** — sweep the monomer feed of one block (a linear scan of
+   one monomer or a grid over several), running a full simulation at each point,
+   with dispersity set as in the Simulator (target Đ, Ctr or ideal exchange).
+   Runs go to the background (cancel at any time) and can use all CPU cores. Each
+   point writes its chain CSV; `batch_summary.csv` collects composition, DPn, Đ,
+   κ*, U, ⟨L⟩ and, for two monomers, structural deviation, one row per point.
 
 ### Headless / command line
 

@@ -1,5 +1,46 @@
 # Changelog
 
+## 1.2.0 — unreleased
+
+Batch Simulator
+- Dispersity is set as in the Simulator: a target Đ (now the default; Ctr is
+  solved for block 1), a chain transfer constant, or ideal exchange. Batch
+  recipes save the mode; 1.0 recipes open in Ctr mode as before.
+- Batches run in the background; the Run button becomes *Cancel Batch*
+  (points already running on other cores finish and are kept).
+- Every scan point reports composition, DPn, Đ, κ*, U, ⟨L⟩ and, for two
+  monomers, the best-matching structural-deviation target with ⟨SD⟩ and the
+  shares of excellent and poor chains. They appear in a *Summary* table and in
+  `batch_summary.csv` (with the batch recipe in `batch_summary.meta.json`).
+- The batch plot shows the instantaneous incorporation over 2 % conversion
+  windows, coloured by scan point with a labelled colour bar. It previously
+  interpolated per-step values that jumped between 0 and 1.
+- Parallel workers are started with "spawn" on every platform (forking the
+  multi-threaded GUI on Linux could deadlock).
+
+Simulator and Analysis
+- New *Composition along chain* panel (selectable; the previous absolute-position
+  density is still available): the fraction of each monomer against normalised
+  chain position, for any number of monomers.
+- The Analysis tab shows a composition heatmap along the chain for three or
+  more monomers, where the mirrored density plot has no room.
+- After block 1 in target-Đ mode the log reports the simulated Đ next to the
+  target and flags differences above 0.02 (the dispersity law is approximate for
+  short chains at low conversion).
+
+Fixes
+- Monomer occurrence counted the start of the run twice, so its first point
+  was zero; each step's occurrence is now paired with the conversion reached
+  at the end of that step.
+- *Analysis → Export Data (CSV)* writes the sequences with the provenance
+  header and `.meta.json` sidecar of the analysed ensemble.
+- Labels with "&" showed an underscore; two Matplotlib warnings removed; an
+  unused λ-era plotting function removed.
+
+Documentation
+- CITATION.cff has an abstract and keywords; the library documentation gives
+  the correct number of monomer pairs (68).
+
 ## 1.0.0 — first public release
 
 Simulation
