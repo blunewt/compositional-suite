@@ -230,7 +230,8 @@ def test_program_has_an_icon(app, win):
     assert not app_module.app_icon().isNull()
     # the icon file must travel with pip installs and frozen builds
     root = os.path.dirname(os.path.dirname(os.path.abspath(app_module.__file__)))
-    assert "data/*.png" in open(os.path.join(root, "pyproject.toml"), encoding="utf-8").read()
+    pyproject = open(os.path.join(root, "pyproject.toml"), encoding="utf-8").read()
+    assert re.search(r'^"compositional_suite\.data" = \[[^\]]*"\*\.png"', pyproject, re.M)
     # every icon the build workflow embeds must exist in the repository
     wf = open(os.path.join(root, ".github", "workflows", "build.yml"), encoding="utf-8").read()
     icons = re.findall(r"--icon\s+(\S+)", wf)

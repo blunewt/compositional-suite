@@ -68,6 +68,17 @@ Fixes
 - Labels with "&" showed an underscore; two Matplotlib warnings removed; an
   unused λ-era plotting function removed.
 
+Packaging
+- `pyproject.toml` declares the licence as an SPDX expression
+  (`license = "MIT"`, `license-files = ["LICENSE"]`, PEP 639) instead of the
+  table form and licence classifier, which setuptools stops supporting in
+  2027. Building from source now needs setuptools 77 or later (pip fetches it
+  automatically).
+- The data folder is declared as a package, so setuptools includes the data
+  tables deliberately instead of warning about them.
+- LICENSE names version 1.1.0 in the DTU notice; a test keeps LICENSE and
+  README in step with `__version__`.
+
 Documentation
 - CITATION.cff has an abstract and keywords; the library documentation gives
   the correct number of monomer pairs (68).
