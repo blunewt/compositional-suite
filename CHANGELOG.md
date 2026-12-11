@@ -80,6 +80,11 @@ Packaging
   README in step with `__version__`.
 
 Documentation
+- Citing: the README and *Help → How to Cite* ask users to cite the software
+  and the version they used (each release archived on Zenodo with a DOI)
+  instead of a paper in preparation. The program's citation uses the title in
+  CITATION.cff, so it matches the Zenodo record, and its BibTeX separates the
+  authors with "and" as BibTeX requires; a test keeps the two in step.
 - CITATION.cff has an abstract and keywords; the library documentation gives
   the correct number of monomer pairs (68).
 

@@ -38,7 +38,7 @@ def test_block_history_records_what_ran():
 
 def test_dpn_matches_seeded_offset():
     # Each chain is seeded with one monomer from the pool, so DPn after block 1
-    # is 1 + X*(DP-1), not X*DP. (Manuscript §4.3 uses this exact prediction.)
+    # is 1 + X*(DP-1), not X*DP.
     e = _engine(N_CHAINs=200, Ctr=se.IDEAL_EXCHANGE)
     e.initialize_chains([50, 50], 60, 60)
     mn = analysis.calculate_pdi([p.asArray() for p in e.polymerArray])["Mn_DP"]
@@ -51,7 +51,7 @@ def test_feed_length_is_validated():
         e.initialize_chains([50, 30, 20], 20, 50)
 
 
-@pytest.mark.parametrize("ctr", [10.0, 100.0])  # closed form is precise here; drifts below ~10 (see manuscript §4.2)
+@pytest.mark.parametrize("ctr", [10.0, 100.0])  # closed form is precise here; drifts below ~10
 def test_dispersity_follows_transfer_law(ctr):
     e = _engine(N_CHAINs=1500, Ctr=ctr, seed=3)
     e.initialize_chains([50, 50], 100, 50)

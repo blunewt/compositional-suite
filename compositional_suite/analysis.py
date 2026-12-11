@@ -514,7 +514,7 @@ def binned_incorporation(conv_history, amounts_history, width: float = 2.0):
 
     Unlike the per-step occurrence (a handful of units per step, so values
     jump between 0 and 1), this integrates the consumption over a window and
-    gives the smooth instantaneous incorporation used in the manuscript.
+    gives a smooth instantaneous incorporation curve.
     Windows in which nothing was consumed are dropped.
     """
     conv = np.asarray(conv_history, dtype=float)

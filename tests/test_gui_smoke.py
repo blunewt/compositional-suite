@@ -11,7 +11,7 @@ import time
 import pytest
 
 pytest.importorskip("PyQt5.QtWidgets")
-from PyQt5.QtWidgets import QApplication, QDialog, QFileDialog, QMessageBox  # noqa: E402
+from PyQt5.QtWidgets import QApplication, QDialog, QFileDialog, QLabel, QMessageBox  # noqa: E402
 
 
 @pytest.fixture(scope="module")
@@ -238,6 +238,30 @@ def test_program_has_an_icon(app, win):
     assert len(icons) == 2
     for rel in icons:
         assert os.path.exists(os.path.join(root, rel)), rel
+
+
+def test_how_to_cite_matches_citation_cff(app, win, monkeypatch):
+    import datetime
+    import os
+    import yaml
+    import compositional_suite as cs
+    from compositional_suite import app as app_module
+    root = os.path.dirname(os.path.dirname(os.path.abspath(app_module.__file__)))
+    with open(os.path.join(root, "CITATION.cff"), encoding="utf-8") as fh:
+        cff = yaml.safe_load(fh)
+    assert cff["title"] == app_module.CITATION_TITLE
+    assert str(cff["version"]) == cs.__version__
+    assert cff["repository-code"] == cs.__url__
+    assert [f'{a["given-names"]} {a["family-names"]}' for a in cff["authors"]] == \
+        [a.strip() for a in cs.__authors__.split(",")]
+    plain, bibtex = app_module.citation_texts(2026)
+    assert cff["title"] in plain and f"Version {cs.__version__}" in plain
+    assert "author  = {Charalampos Sideris and Anton A. A. Autzen}" in bibtex
+    shown = []
+    monkeypatch.setattr(QDialog, "exec_", lambda self: shown.append(self) or 0)
+    win.show_how_to_cite()
+    text = " ".join(w.text() for w in shown[0].findChildren(QLabel))
+    assert "Zenodo" in text and "manuscript" not in text.lower() and "template" not in text.lower()
 
 
 def test_about_dialog_states_dtu_copyright(app, win):

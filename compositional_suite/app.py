@@ -144,23 +144,36 @@ APP_LICENSE = "MIT License"
 APP_REPO_URL = __url__
 APP_AUTHORS = __authors__
 
-# Citation template. Replace the placeholders with the published reference
-# (and DOI) once the Compositional Suite paper is out.
+# Citation of the software itself (Help > How to Cite). The title is the one
+# in CITATION.cff, which Zenodo uses for the archived record (a test keeps the
+# two equal). The DOI is not built in: Zenodo issues it only after a release
+# is published, so the dialog points to the repository, where the README and
+# CITATION.cff carry it.
+CITATION_TITLE = ("Compositional Suite: Monte Carlo simulation of multi-block radical "
+                  "copolymerization and sequence architecture analysis")
 CITATION_PLAIN = (
-    f"{APP_AUTHORS} ({{year}}). {APP_NAME}: a Monte-Carlo simulator for radical "
-    "copolymerization sequence analysis (Version {version}) [Computer software]. "
-    f"{APP_REPO_URL}"
+    f"{APP_AUTHORS} ({{year}}). {CITATION_TITLE} (Version {{version}}) "
+    f"[Computer software]. {APP_REPO_URL}"
 )
 CITATION_BIBTEX = (
     "@software{{compositional_suite_{year},\n"
     "  author  = {{{authors}}},\n"
-    "  title   = {{{name}: a Monte-Carlo simulator for radical "
-    "copolymerization sequence analysis}},\n"
+    "  title   = {{{title}}},\n"
     "  version = {{{version}}},\n"
     "  year    = {{{year}}},\n"
     "  url     = {{{url}}}\n"
     "}}"
 )
+
+
+def citation_texts(year):
+    """Plain and BibTeX citation of this version (BibTeX separates authors with 'and')."""
+    plain = CITATION_PLAIN.format(year=year, version=APP_VERSION)
+    bibtex = CITATION_BIBTEX.format(
+        year=year, authors=" and ".join(a.strip() for a in APP_AUTHORS.split(",")),
+        title=CITATION_TITLE, version=APP_VERSION, url=APP_REPO_URL,
+    )
+    return plain, bibtex
 
 
 # ---------------------------------------------------------------------------
@@ -750,25 +763,25 @@ class CompositionalSuiteApp(QMainWindow):
 
     def show_how_to_cite(self):
         """Shows a citation template (plain + BibTeX) for Compositional Suite."""
-        year = datetime.datetime.now().year
-        plain = CITATION_PLAIN.format(year=year, version=APP_VERSION)
-        bibtex = CITATION_BIBTEX.format(
-            year=year, authors=APP_AUTHORS, name=APP_NAME,
-            version=APP_VERSION, url=APP_REPO_URL,
-        )
+        plain, bibtex = citation_texts(datetime.datetime.now().year)
 
         dialog = QDialog(self)
         dialog.setWindowTitle("How to Cite")
-        dialog.setMinimumSize(620, 420)
+        dialog.setMinimumSize(680, 500)
         layout = QVBoxLayout(dialog)
-        layout.addWidget(QLabel(
-            "If Compositional Suite contributes to published work, please cite it. "
-            "Update this template with the paper reference and DOI once available."
-        ))
+        intro = QLabel(
+            "If Compositional Suite contributes to published work, please cite the "
+            "software and the version you used. Each release is archived on Zenodo "
+            "with its own DOI, listed on the repository page: "
+            f"<a href='{APP_REPO_URL}'>{APP_REPO_URL}</a>"
+        )
+        intro.setWordWrap(True)
+        intro.setOpenExternalLinks(True)
+        layout.addWidget(intro)
         layout.addWidget(QLabel("<b>Citation</b>"))
         plain_view = QTextEdit()
         plain_view.setReadOnly(True)
-        plain_view.setMaximumHeight(90)
+        plain_view.setMaximumHeight(120)
         plain_view.setPlainText(plain)
         layout.addWidget(plain_view)
 

@@ -258,11 +258,12 @@ python tools/set_release_info.py --org <org>   # fill in the repository URLs
 
 ## Citing
 
-If you use Compositional Suite in published work, please cite the accompanying paper.
+If you use Compositional Suite in published work, please cite the software and
+the version you used. GitHub's *Cite this repository* button (right-hand side of
+the repository page, from [`CITATION.cff`](CITATION.cff)) gives the reference in
+APA and BibTeX format; *Help → How to Cite* in the program gives the same.
 
-A paper describing Compositional Suite is in preparation. Until it is published,
-please cite the software itself using the metadata in [`CITATION.cff`](CITATION.cff)
-(GitHub's *Cite this repository* button).
+Each release is archived on [Zenodo](https://zenodo.org), which gives it a DOI.
 
 ---
 
