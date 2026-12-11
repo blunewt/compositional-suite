@@ -440,15 +440,21 @@ class SimulationEngine:
         # recipes are built from this rather than from GUI widgets, so a
         # dataset always describes what was actually simulated.
         self.block_history: list = []
+        # Copies of the ensemble at requested conversions (run_propagation).
+        self.snapshots: list = []
 
     def _record_block(self, MRs, BLOCK_LEN, conversion, purge, result):
-        self.block_history.append({
+        record = {
             "mrs": [float(m) for m in MRs],
             "dp": int(BLOCK_LEN),
             "conversion": float(conversion),
             "purge": bool(purge),
             "status": result[2],
-        })
+        }
+        taken = [sn["requested"] for sn in self.snapshots if sn["block"] == self.block_num]
+        if taken:                       # recorded only when requested (recipes stay as before)
+            record["snapshots"] = taken
+        self.block_history.append(record)
         return result
 
     # ------------------------------------------------------------------
@@ -480,7 +486,8 @@ class SimulationEngine:
     # ------------------------------------------------------------------
     # Public simulation interface
     # ------------------------------------------------------------------
-    def initialize_chains(self, MRs: list, BLOCK_LEN: int, conversion: float):
+    def initialize_chains(self, MRs: list, BLOCK_LEN: int, conversion: float,
+                          snapshots=None):
         """
         Creates the chain ensemble and runs the first propagation block.
 
@@ -492,6 +499,8 @@ class SimulationEngine:
             MRs:        Monomer feed ratios for this block.
             BLOCK_LEN:  Target average degree of polymerisation for this block.
             conversion: Target monomer conversion (0–100 %).
+            snapshots:  Optional conversions (%) below ``conversion`` at which a
+                        copy of the ensemble is kept in ``self.snapshots``.
 
         Returns:
             Tuple of (conversion_history, monomerAmounts_history, status).
@@ -511,10 +520,10 @@ class SimulationEngine:
             self.monomerAmounts[starting_monomer - 1] -= 1
 
         return self._record_block(MRs, BLOCK_LEN, conversion, False,
-                                  self.run_propagation(conversion))
+                                  self.run_propagation(conversion, snapshots))
 
     def add_new_block(self, MRs: list, BLOCK_LEN: int, conversion: float,
-                      purge_monomers: bool = False):
+                      purge_monomers: bool = False, snapshots=None):
         """
         Adds a new monomer feed block to the existing chain ensemble.
 
@@ -528,6 +537,8 @@ class SimulationEngine:
             conversion:     Target monomer conversion for this block (0–100 %).
             purge_monomers: If True, zeroes out remaining monomers before adding
                             the new feed. Default False.
+            snapshots:      Optional conversions (%) of this block at which a copy
+                            of the ensemble is kept in ``self.snapshots``.
 
         Returns:
             Tuple of (conversion_history, monomerAmounts_history, status).
@@ -547,12 +558,12 @@ class SimulationEngine:
             self.monomerAmounts[i] += monomers_to_add[i]
 
         return self._record_block(MRs, BLOCK_LEN, conversion, purge_monomers,
-                                  self.run_propagation(conversion))
+                                  self.run_propagation(conversion, snapshots))
 
     # ------------------------------------------------------------------
     # Core propagation loop
     # ------------------------------------------------------------------
-    def run_propagation(self, conversion: float):
+    def run_propagation(self, conversion: float, snapshots=None):
         """
         Propagates chains until `conversion`% of the current monomer pool
         is consumed.
@@ -563,6 +574,14 @@ class SimulationEngine:
 
         Returns (conversion_history, monomerAmounts_history, status).
         status is "ok" or "stuck" (polymerization halted before target conversion).
+
+        ``snapshots`` (conversions in %, below ``conversion``): when the block
+        first reaches each one, a copy of every chain is appended to
+        ``self.snapshots`` as {"block", "conversion" (reached), "requested",
+        "chains"}. The burst length depends only on the current [M]/[CTA], so
+        such a copy is the ensemble of the same recipe stopped there (to within
+        the burst in progress). Copying draws no random numbers: seeded runs are
+        unchanged.
         """
         initial_pool_size = sum(self.monomerAmounts)
         self.initial_monomer_amounts_in_block = self.monomerAmounts.copy()
@@ -578,6 +597,16 @@ class SimulationEngine:
         consumed_count = 0
         status = "ok"
         max_retries = self.N_CHAINs * _MAX_RETRY_MULTIPLIER
+        pending = sorted({float(x) for x in (snapshots or []) if 0 < float(x) < conversion})
+        thresholds = [(x, int(initial_pool_size * x / 100.0)) for x in pending]
+
+        def _take_snapshots():
+            while thresholds and consumed_count >= thresholds[0][1]:
+                requested, _count = thresholds.pop(0)
+                self.snapshots.append({
+                    "block": self.block_num, "requested": requested,
+                    "conversion": 100.0 * consumed_count / initial_pool_size,
+                    "chains": [list(p.asArray()) for p in self.polymerArray]})
 
         while consumed_count < monomers_to_consume and sum(self.monomerAmounts) > 0:
             # Select a chain that can still propagate
@@ -588,6 +617,7 @@ class SimulationEngine:
                     polymer = candidate
                     break
 
+            _take_snapshots()
             if polymer is None:
                 status = "stuck"
                 logger.warning(
@@ -642,6 +672,7 @@ class SimulationEngine:
                     conversion_history.append(min(conv_pct, 100.0))
                     monomerAmounts_history.append(self.monomerAmounts.copy())
 
+        _take_snapshots()        # a last burst can pass a threshold and the target together
         return (conversion_history, np.array(monomerAmounts_history), status)
 
     def _draw_burst_length(self, consumed_count: int, monomers_to_consume: int,

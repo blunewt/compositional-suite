@@ -2,3 +2,5 @@
 # Binary assets
 *.png       binary
 *.pdf       binary
+# Data tables
+*.csv       text eol=lf

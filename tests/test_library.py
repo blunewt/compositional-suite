@@ -13,8 +13,12 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 def test_data_file_is_consistent():
     entries = rl.load()
     assert len(entries) > 100
-    assert {e.dataset for e in entries} == {"own_curated"}        # the only shipped list
+    # curated table + Polymer Handbook selection (high-confidence DOIs only)
+    assert {e.dataset for e in entries} == {"own_curated", "polymer_handbook"}
     assert len({e.id for e in entries}) == len(entries)
+    for e in entries:
+        if e.dataset == "polymer_handbook":
+            assert e.usable and e.doi and e.id.startswith("PH-")
     for e in entries:
         if e.usable:
             assert e.r1 is not None and e.r2 is not None and e.r1 >= 0 and e.r2 >= 0
@@ -94,3 +98,27 @@ def test_local_addon_is_merged_and_validated(local_dir, tmp_path_factory):
 def test_common_alternative_names_resolve():
     assert rl.resolve("furan-2,5-dione") == "Maleic anhydride"
     assert rl.resolve("vinylbenzene") == "Styrene"
+
+
+def test_handbook_rows_do_not_change_curated_defaults():
+    # Defaults of pairs in the curated table are the 1.0 defaults: curated rows
+    # rank before Handbook rows, which only fill pairs the curated table lacks.
+    assert rl.default_entry("Acrylic acid", "Styrene").entry.id == "OWN-0032"
+    assert rl.default_entry("Styrene", "Methyl methacrylate").entry.dataset == "own_curated"
+    for e in rl.load():
+        if e.dataset == "own_curated" and e.usable:
+            d = rl.default_entry(e.monomer_1, e.monomer_2)
+            assert d.entry.dataset == "own_curated"
+    sty_an = rl.default_entry("Styrene", "Acrylonitrile")             # Handbook-only pair
+    assert sty_an.entry.dataset == "polymer_handbook"
+    assert (sty_an.r_a, sty_an.r_b) == pytest.approx((0.29, 0.02))
+
+
+def test_handbook_selection_has_no_mirrored_copies():
+    seen = set()
+    for e in rl.load():
+        if e.dataset != "polymer_handbook":
+            continue
+        key = (tuple(sorted([(e.monomer_1, e.r1), (e.monomer_2, e.r2)])), e.doi.lower())
+        assert key not in seen, e.id
+        seen.add(key)

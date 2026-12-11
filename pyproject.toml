@@ -1,5 +1,6 @@
 [build-system]
-requires = ["setuptools>=68", "wheel"]
+# setuptools 77 is the first release that reads the SPDX licence fields below (PEP 639).
+requires = ["setuptools>=77"]
 build-backend = "setuptools.build_meta"
 
 [project]
@@ -8,7 +9,10 @@ dynamic = ["version"]
 description = "Stochastic copolymerisation simulation, sequence analysis, and structural-deviation metrics"
 readme = "README.md"
 requires-python = ">=3.10"
-license = { file = "LICENSE" }
+# SPDX licence expression and the licence file (PEP 639). Do not add a
+# "License ::" classifier: setuptools refuses one next to an expression.
+license = "MIT"
+license-files = ["LICENSE"]
 authors = [
     { name = "Charalampos Sideris", email = "sideris.xar@gmail.com" },
     { name = "Anton A. A. Autzen" },
@@ -18,7 +22,6 @@ classifiers = [
     "Development Status :: 4 - Beta",
     "Intended Audience :: Science/Research",
     "Topic :: Scientific/Engineering :: Chemistry",
-    "License :: OSI Approved :: MIT License",
     "Programming Language :: Python :: 3",
     "Operating System :: OS Independent",
 ]
@@ -63,13 +66,15 @@ compositional-suite-cli = "compositional_suite.headless:main"
 compositional-suite-gui = "compositional_suite.app:main"
 
 [tool.setuptools]
-packages = ["compositional_suite", "compositional_suite.sd_metrics"]
+packages = ["compositional_suite", "compositional_suite.sd_metrics", "compositional_suite.data"]
 
-# The reactivity-ratio library ships inside the package (read at runtime by
-# compositional_suite.reactivity_library). Without this it is silently left out of
-# wheels and the GUI's library features report "data file missing".
+# The data tables (reactivity-ratio library, RAFT-agent Ctr values) and the
+# icon ship inside the package and are read at runtime. compositional_suite.data
+# is listed as a package above so setuptools includes it deliberately; without
+# these lines the files are left out of wheels and the GUI reports
+# "data file missing".
 [tool.setuptools.package-data]
-compositional_suite = ["data/*.csv", "data/*.png"]
+"compositional_suite.data" = ["*.csv", "*.png"]
 
 [tool.setuptools.dynamic]
 version = { attr = "compositional_suite.__version__" }

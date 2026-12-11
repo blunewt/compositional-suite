@@ -46,10 +46,17 @@ terminal unit carrying the radical — e.g. ``[10.0, 200.0]``. The string
 ``"ideal"`` stands for the instantaneous-exchange limit (infinity), which has
 no portable JSON spelling, and is accepted in either position.
 
-``monomer_names`` and ``r_sources`` are optional. ``r_sources`` maps a 1-based
-pair ("1-2") to the reactivity-ratio library entry the values came from.
+``monomer_names``, ``r_sources`` and ``ctr_sources`` are optional. ``r_sources``
+maps a 1-based pair ("1-2") to the reactivity-ratio library entry the values
+came from; ``ctr_sources`` maps a 1-based monomer ("1") to the RAFT-agent table
+entry its Ctr came from (record only; ``ctr`` holds the values).
 ``r_values`` may also be the string ``"library"``: the matrix is then built
 from ``monomer_names`` with the library's default entry for every pair.
+
+A block may list ``snapshots``: conversions (%) below its ``conversion`` at
+which the ensemble is also kept, e.g. ``"snapshots": [50, 70, 90]``. The
+command line writes each as ``chains_block<b>_at<x>pct.csv``; it is the
+ensemble of the same recipe stopped at that conversion.
 
 Version history
 ~~~~~~~~~~~~~~~
@@ -73,7 +80,7 @@ RECIPE_FORMAT_VERSION = 2
 # Order of the compact comment header written to the top of every CSV export.
 _HEADER_KEYS = (
     "engine_version", "date", "n_monomers", "monomer_names", "n_chains",
-    "r_ij", "r_sources", "Ctr", "seed", "prune_dp", "blocks",
+    "r_ij", "r_sources", "Ctr", "ctr_sources", "seed", "prune_dp", "blocks",
 )
 
 # Infinity has no portable JSON/YAML spelling, so the ideal-exchange limit is
@@ -243,6 +250,8 @@ def validate_recipe(recipe: dict) -> dict:
             raise ValueError(f"global.monomer_names must be a list of {n} strings.")
     if g.get("r_sources") is not None and not isinstance(g["r_sources"], dict):
         raise ValueError("global.r_sources must be an object such as {\"1-2\": \"OWN-0003\"}.")
+    if g.get("ctr_sources") is not None and not isinstance(g["ctr_sources"], dict):
+        raise ValueError("global.ctr_sources must be an object such as {\"1\": \"RAFT-004\"}.")
 
     r = g.get("r_values")
     if r == "library":
@@ -300,6 +309,12 @@ def validate_recipe(recipe: dict) -> dict:
             raise ValueError(f"blocks[{i}].dp must be >= 1.")
         if not (isinstance(b["conversion"], (int, float)) and 0 < b["conversion"] <= 100):
             raise ValueError(f"blocks[{i}].conversion must be in (0, 100].")
+        snaps = b.get("snapshots")
+        if snaps is not None and (
+                not isinstance(snaps, list)
+                or not all(isinstance(x, (int, float)) and 0 < x < b["conversion"] for x in snaps)):
+            raise ValueError(f"blocks[{i}].snapshots must be a list of conversions (%) "
+                             f"between 0 and the block's conversion ({b['conversion']}).")
 
     return recipe
 
@@ -430,6 +445,8 @@ def build_dataset_metadata(global_setup: dict, blocks: list,
         meta["monomer_names"] = list(g["monomer_names"])
     if g.get("r_sources"):
         meta["r_sources"] = dict(g["r_sources"])
+    if g.get("ctr_sources"):
+        meta["ctr_sources"] = dict(g["ctr_sources"])
     if extra:
         meta.update(extra)
     return meta
@@ -471,6 +488,45 @@ def write_chains_csv(path: str, chains: list, metadata: dict = None,
     if metadata and write_sidecar:
         with open(sidecar_path(path), "w", encoding="utf-8") as jf:
             json.dump(metadata, jf, indent=2)
+
+
+def read_dataset_metadata(csv_path: str):
+    """
+    Returns the provenance metadata of a chain CSV, or None if it has none.
+
+    The ``.meta.json`` sidecar is preferred (it holds the full record); without
+    it, the ``# key=value`` header lines written by :func:`write_chains_csv`
+    are parsed instead.
+    """
+    side = sidecar_path(csv_path)
+    if os.path.isfile(side):
+        try:
+            with open(side, "r", encoding="utf-8") as jf:
+                meta = json.load(jf)
+            if isinstance(meta, dict):
+                return meta
+        except (OSError, ValueError):
+            pass
+    meta = {}
+    try:
+        with open(csv_path, "r", encoding="utf-8") as f:
+            for line in f:
+                if not line.lstrip().startswith("#"):
+                    break
+                body = line.lstrip()[1:].strip()
+                key, sep, value = body.partition("=")
+                if not sep or key.strip() not in _HEADER_KEYS:
+                    continue
+                try:
+                    meta[key.strip()] = json.loads(value)
+                except ValueError:
+                    meta[key.strip()] = value.strip()
+    except OSError:
+        return None
+    if meta:
+        meta.setdefault("format", "compositional_suite-dataset")
+        return meta
+    return None
 
 
 # ---------------------------------------------------------------------------

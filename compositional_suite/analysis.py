@@ -233,6 +233,36 @@ def get_local_composition_data(polymer_array: list, num_bins: int = 100) -> pd.D
     return local_composition
 
 
+def composition_profile(polymer_array: list, n_mons: int, num_bins: int = 40):
+    """
+    Ensemble composition along the chain.
+
+    Each unit is placed at its normalised position i / (L - 1) (0 = first unit,
+    1 = last), so chains of every length contribute to every bin; chains of
+    one unit are skipped. Returns ``(centres, fractions, units_per_bin)`` with
+    ``fractions[m, b]`` the fraction of monomer m + 1 among all units in bin b
+    (columns sum to 1 wherever the bin holds units).
+    """
+    lengths = np.fromiter((len(c) for c in polymer_array), dtype=np.int64,
+                          count=len(polymer_array))
+    keep = lengths > 1
+    edges = np.linspace(0.0, 1.0, num_bins + 1)
+    centres = (edges[:-1] + edges[1:]) / 2
+    if not keep.any():
+        return centres, np.zeros((n_mons, num_bins)), np.zeros(num_bins)
+    chains = [c for c, k in zip(polymer_array, keep) if k]
+    lens = lengths[keep]
+    mons = np.concatenate([np.asarray(c, dtype=np.int64) for c in chains])
+    pos = np.concatenate([np.arange(n) / (n - 1) for n in lens])
+    b = np.minimum((pos * num_bins).astype(np.int64), num_bins - 1)
+    ok = (mons >= 1) & (mons <= n_mons)
+    counts = np.zeros((n_mons, num_bins))
+    np.add.at(counts, (mons[ok] - 1, b[ok]), 1.0)
+    totals = counts.sum(axis=0)
+    fractions = counts / np.where(totals > 0, totals, 1.0)
+    return centres, fractions, totals
+
+
 def calculate_cmm(polymer_array: list) -> dict:
     """Centre-of-mass metric: mean normalised position per monomer."""
     pos_df = get_normalized_positional_data(polymer_array)
@@ -436,15 +466,19 @@ def calculate_monomer_occurrence(initial_amounts: list,
     """
     Fraction of each monomer in each consumption step.
 
-    initial_amounts is used only when amounts_history does NOT already contain
-    the t=0 row (legacy callers).  Since simulation_engine now captures t=0 as
-    the first row, callers that pass the engine's history directly will get a
-    correct result without prepending.
+    The engine records the t = 0 amounts as the first row of its history, so
+    ``initial_amounts`` is prepended only when that row is missing (legacy
+    callers). Prepending it twice gave a first step with no consumption and a
+    spurious all-zero first point.
     """
-    if amounts_history is None or amounts_history.size == 0:
+    if amounts_history is None or np.asarray(amounts_history).size == 0:
         return np.array([])
-    initial_amounts_np = np.array(initial_amounts).reshape(1, -1)
-    full_amounts_hist = np.vstack([initial_amounts_np, amounts_history])
+    amounts_history = np.asarray(amounts_history, dtype=float)
+    initial_amounts_np = np.asarray(initial_amounts, dtype=float).reshape(1, -1)
+    if np.allclose(amounts_history[0], initial_amounts_np[0]):
+        full_amounts_hist = amounts_history
+    else:
+        full_amounts_hist = np.vstack([initial_amounts_np, amounts_history])
     consumed_in_steps = -np.diff(full_amounts_hist, axis=0)
     total_consumed_per_step = np.sum(consumed_in_steps, axis=1, keepdims=True)
     occurrence_history = np.divide(
@@ -453,6 +487,56 @@ def calculate_monomer_occurrence(initial_amounts: list,
         where=total_consumed_per_step != 0,
     )
     return occurrence_history
+
+
+def align_occurrence(conv_history, occurrence_history):
+    """
+    Pairs each occurrence row with its conversion. Row k of
+    ``calculate_monomer_occurrence`` is the step from history row k to k + 1,
+    so it belongs to the conversion reached at the end of that step,
+    ``conv_history[k + 1]``. Histories of equal length (legacy callers that
+    prepended the start row) are paired one to one.
+
+    Returns (conversion, occurrence) as numpy arrays of equal length.
+    """
+    conv = np.asarray(conv_history, dtype=float)
+    occ = np.asarray(occurrence_history, dtype=float)
+    if len(occ) == len(conv) - 1:
+        conv = conv[1:]
+    n = min(len(conv), len(occ))
+    return conv[:n], occ[:n]
+
+
+def binned_incorporation(conv_history, amounts_history, width: float = 2.0):
+    """
+    Fraction of each monomer among the units added in each conversion window
+    of ``width`` percent: (window centres, fractions[window, monomer]).
+
+    Unlike the per-step occurrence (a handful of units per step, so values
+    jump between 0 and 1), this integrates the consumption over a window and
+    gives a smooth instantaneous incorporation curve.
+    Windows in which nothing was consumed are dropped.
+    """
+    conv = np.asarray(conv_history, dtype=float)
+    amounts = np.asarray(amounts_history, dtype=float)
+    if conv.size < 2 or amounts.ndim != 2 or len(amounts) != len(conv):
+        return np.array([]), np.empty((0, amounts.shape[-1] if amounts.ndim == 2 else 0))
+    order = np.argsort(conv, kind="stable")
+    conv, amounts = conv[order], amounts[order]
+    keep = np.r_[True, np.diff(conv) > 0]
+    conv, amounts = conv[keep], amounts[keep]
+    consumed = amounts[0] - amounts                    # cumulative per monomer
+    edges = np.arange(conv[0], conv[-1] + width, width)
+    if len(edges) < 2:
+        return np.array([]), np.empty((0, amounts.shape[1]))
+    edges[-1] = min(edges[-1], conv[-1])
+    cum = np.column_stack([np.interp(edges, conv, consumed[:, i])
+                           for i in range(amounts.shape[1])])
+    added = np.diff(cum, axis=0)
+    tot = added.sum(axis=1)
+    ok = tot > 0
+    centres = ((edges[:-1] + edges[1:]) / 2)[ok]
+    return centres, added[ok] / tot[ok, None]
 
 
 def calculate_run_lengths(polymer_array: list, monomer_id: int):

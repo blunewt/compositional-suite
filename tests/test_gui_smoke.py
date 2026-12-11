@@ -11,7 +11,7 @@ import time
 import pytest
 
 pytest.importorskip("PyQt5.QtWidgets")
-from PyQt5.QtWidgets import QApplication, QDialog, QFileDialog, QMessageBox  # noqa: E402
+from PyQt5.QtWidgets import QApplication, QDialog, QFileDialog, QLabel, QMessageBox  # noqa: E402
 
 
 @pytest.fixture(scope="module")
@@ -131,14 +131,20 @@ def test_library_fill_and_browser(app, win, monkeypatch):
     browser.close()
 
 
+def _run_batch(app, win):
+    win.run_batch_simulation()
+    _wait(app, lambda: getattr(win, "_batch_worker", None) is None)
+
+
 def test_batch_scan_sequential(app, win, tmp_path):
     win.n_chains_spin_batch.setValue(80)
     win.num_steps_spin.setValue(2)
     win.parallel_check.setChecked(False)
     win.output_dir_path = str(tmp_path)
-    win.run_batch_simulation()
+    _run_batch(app, win)
     assert len(win.batch_results) == 2
-    assert len(list(tmp_path.glob("*.csv"))) == 2
+    assert len(list(tmp_path.glob("NM*.csv"))) == 2           # one chain file per point
+    assert (tmp_path / "batch_summary.csv").exists()
 
 
 def test_sd_metrics_only_for_two_monomers():
@@ -224,13 +230,38 @@ def test_program_has_an_icon(app, win):
     assert not app_module.app_icon().isNull()
     # the icon file must travel with pip installs and frozen builds
     root = os.path.dirname(os.path.dirname(os.path.abspath(app_module.__file__)))
-    assert "data/*.png" in open(os.path.join(root, "pyproject.toml"), encoding="utf-8").read()
+    pyproject = open(os.path.join(root, "pyproject.toml"), encoding="utf-8").read()
+    assert re.search(r'^"compositional_suite\.data" = \[[^\]]*"\*\.png"', pyproject, re.M)
     # every icon the build workflow embeds must exist in the repository
     wf = open(os.path.join(root, ".github", "workflows", "build.yml"), encoding="utf-8").read()
     icons = re.findall(r"--icon\s+(\S+)", wf)
     assert len(icons) == 2
     for rel in icons:
         assert os.path.exists(os.path.join(root, rel)), rel
+
+
+def test_how_to_cite_matches_citation_cff(app, win, monkeypatch):
+    import datetime
+    import os
+    import yaml
+    import compositional_suite as cs
+    from compositional_suite import app as app_module
+    root = os.path.dirname(os.path.dirname(os.path.abspath(app_module.__file__)))
+    with open(os.path.join(root, "CITATION.cff"), encoding="utf-8") as fh:
+        cff = yaml.safe_load(fh)
+    assert cff["title"] == app_module.CITATION_TITLE
+    assert str(cff["version"]) == cs.__version__
+    assert cff["repository-code"] == cs.__url__
+    assert [f'{a["given-names"]} {a["family-names"]}' for a in cff["authors"]] == \
+        [a.strip() for a in cs.__authors__.split(",")]
+    plain, bibtex = app_module.citation_texts(2026)
+    assert cff["title"] in plain and f"Version {cs.__version__}" in plain
+    assert "author  = {Charalampos Sideris and Anton A. A. Autzen}" in bibtex
+    shown = []
+    monkeypatch.setattr(QDialog, "exec_", lambda self: shown.append(self) or 0)
+    win.show_how_to_cite()
+    text = " ".join(w.text() for w in shown[0].findChildren(QLabel))
+    assert "Zenodo" in text and "manuscript" not in text.lower() and "template" not in text.lower()
 
 
 def test_about_dialog_states_dtu_copyright(app, win):

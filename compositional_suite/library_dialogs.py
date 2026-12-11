@@ -24,7 +24,7 @@ _MAX_ROWS_SHOWN = 3000
 _DATASET_LABELS = {
     "own_curated": "Own curated (shipped)",
     "textbook_table_6_1": "Textbook Table 6.1 (local)",
-    "polymer_handbook": "Polymer Handbook (local)",
+    "polymer_handbook": "Polymer Handbook selection (shipped)",
 }
 _SOURCE_NOTE = (
     "Values are reported as published; reactivity ratios depend on temperature, "
@@ -285,3 +285,151 @@ def apply_selection_to_inputs(r_inputs, selection):
         r_inputs[j][i].setValue(pe.r_b)       # i < j: position i in row j
         sources[f"{i + 1}-{j + 1}"] = pe.entry.id
     return sources
+
+
+# ---------------------------------------------------------------------------
+# RAFT-agent chain transfer constants
+# ---------------------------------------------------------------------------
+
+_RAFT_NOTE = (
+    "Values from Moad, Rizzardo and Thang, Polymer 2008, 49, 1079 (Tables 9, 14 and 21), "
+    "with the primary reference of each. They were measured at the stated temperature, "
+    "mostly in homopolymerizations, and a Ctr changes with temperature and monomer: treat "
+    "them as indicative. Where a main-equilibrium Ctr is reported it is used (the program "
+    "applies one exchange constant to every chain end); otherwise the apparent Ctr of the "
+    "initial agent. ~, >, ≥ and < mark approximate values and bounds."
+)
+
+
+class RaftAgentDialog(QDialog):
+    """
+    Choose a RAFT agent and, for each monomer slot, one published Ctr.
+
+    After ``exec_()`` returns Accepted, :attr:`selection` maps 0-based slot
+    indices to :class:`raft_agents.RaftEntry` (slots left on "keep" are absent)
+    and :attr:`agent_name` holds the agent's name.
+    """
+
+    def __init__(self, n_monomers: int, monomer_names=None, current_values=None, parent=None):
+        from . import raft_agents as ra
+        super().__init__(parent)
+        self._ra = ra
+        self.setWindowTitle("Chain Transfer Constants from a RAFT Agent")
+        self.resize(1400, 620)
+        self.n = n_monomers
+        self.names = list(monomer_names or [None] * n_monomers)
+        self.current = list(current_values or [None] * n_monomers)
+        self.selection = {}
+        self.agent_name = ""
+
+        lay = QVBoxLayout(self)
+        intro = QLabel(_RAFT_NOTE)
+        intro.setWordWrap(True)
+        lay.addWidget(intro)
+
+        row = QHBoxLayout()
+        row.addWidget(QLabel("RAFT agent:"))
+        self.agent_combo = QComboBox()
+        for key, name, klass, entries in ra.agents():
+            mons = sorted({e.abbr for e in entries})
+            self.agent_combo.addItem(f"{name}   [{klass}; {', '.join(mons)}]", key)
+        row.addWidget(self.agent_combo, 1)
+        lay.addLayout(row)
+
+        self.table = QTableWidget(0, 8)
+        self.table.setHorizontalHeaderLabels(
+            ["Monomer", "T (°C)", "Ctr,app", "Ctr", "C−tr", "Basis", "Note", "Primary reference"])
+        self.table.setEditTriggers(QAbstractItemView.NoEditTriggers)
+        self.table.setSelectionMode(QAbstractItemView.NoSelection)
+        self.table.verticalHeader().setVisible(False)
+        self.table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeToContents)
+        self.table.horizontalHeader().setStretchLastSection(True)
+        lay.addWidget(self.table, 1)
+
+        grid = QGridLayout()
+        self.slot_combos = []
+        for i in range(n_monomers):
+            name = self.names[i] if i < len(self.names) else None
+            label = f"Ctr{i + 1} (M{i + 1}: {rl.display_name(name) if name else 'not named'}):"
+            combo = QComboBox()
+            grid.addWidget(QLabel(label), i, 0)
+            grid.addWidget(combo, i, 1)
+            self.slot_combos.append(combo)
+        lay.addLayout(grid)
+
+        self.status = QLabel("")
+        self.status.setWordWrap(True)
+        lay.addWidget(self.status)
+
+        self.buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+        self.buttons.button(QDialogButtonBox.Ok).setText("Apply to Ctr")
+        self.buttons.accepted.connect(self._accept)
+        self.buttons.rejected.connect(self.reject)
+        lay.addWidget(self.buttons)
+
+        self.agent_combo.currentIndexChanged.connect(self._agent_changed)
+        for combo in self.slot_combos:
+            combo.currentIndexChanged.connect(self._update_status)
+        start = self._best_agent_index()
+        self.agent_combo.setCurrentIndex(start)
+        self._agent_changed()
+
+    def _agent_entries(self):
+        key = self.agent_combo.currentData()
+        return next((es for k, _n, _c, es in self._ra.agents() if k == key), [])
+
+    def _best_agent_index(self) -> int:
+        """The agent with the best-ranked data for every named monomer
+        (raft_agents.best_agent), else the first agent."""
+        key = self._ra.best_agent(self.names)
+        idx = self.agent_combo.findData(key) if key else -1
+        return max(idx, 0)
+
+    def _agent_changed(self, *_):
+        entries = self._agent_entries()
+        self.table.setRowCount(len(entries))
+        for r, e in enumerate(entries):
+            cells = [e.monomer, e.temperature_C, e.ctr_app, e.ctr, e.ctr_reverse,
+                     e.basis, e.note, e.reference]
+            for c, text in enumerate(cells):
+                self.table.setItem(r, c, QTableWidgetItem(text))
+        for i, combo in enumerate(self.slot_combos):
+            combo.blockSignals(True)
+            combo.clear()
+            cur = self.current[i] if i < len(self.current) else None
+            combo.addItem("keep the current value" + (f" ({cur:g})" if cur is not None else ""), None)
+            for e in entries:
+                combo.addItem(e.label(), e.id)
+            name = self.names[i] if i < len(self.names) else None
+            default = self._ra.default_entry_for(entries, name) if name else None
+            if default is not None:
+                combo.setCurrentIndex(combo.findData(default.id))
+            combo.blockSignals(False)
+        self._update_status()
+
+    def _update_status(self, *_):
+        chosen = [c.currentData() for c in self.slot_combos]
+        n_set = sum(1 for c in chosen if c)
+        msgs = []
+        if n_set == 0:
+            msgs.append("Choose an entry for at least one monomer.")
+        for i, cid in enumerate(chosen):
+            if not cid:
+                continue
+            e = self._ra.get(cid)
+            name = self.names[i] if i < len(self.names) else None
+            if name and not self._ra.matches_monomer(e, name):
+                msgs.append(f"M{i + 1} is {rl.display_name(name)} but the chosen value was "
+                            f"measured with {e.monomer}.")
+            if e.qualifier:
+                msgs.append(f"Ctr{i + 1}: {e.value_text()} is approximate or a bound.")
+        if n_set and n_set < self.n:
+            msgs.append("Monomers left on 'keep' retain their current Ctr.")
+        self.status.setText("  ".join(msgs))
+        self.buttons.button(QDialogButtonBox.Ok).setEnabled(n_set > 0)
+
+    def _accept(self):
+        self.selection = {i: self._ra.get(c.currentData())
+                          for i, c in enumerate(self.slot_combos) if c.currentData()}
+        self.agent_name = self._agent_entries()[0].agent if self._agent_entries() else ""
+        self.accept()

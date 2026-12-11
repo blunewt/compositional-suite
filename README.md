@@ -88,17 +88,29 @@ The main window has four tabs:
 
 1. **Simulator** — configure reactivity ratios (typed in, or filled from the
    bundled library with **From library…**), monomer feed, and the chain
-   transfer constant Ctr (or a target Đ, solved for Ctr analytically); run single
-   or multi-block polymerisations; watch conversion curves and sequence heatmaps
-   update in real time.
+   transfer constant Ctr (typed in, taken from published RAFT agents with
+   **From RAFT agent…** — see [docs/RAFT_AGENTS.md](docs/RAFT_AGENTS.md) — or
+   solved analytically from a target Đ); run single
+   or multi-block polymerisations, optionally keeping the ensemble at earlier
+   conversions from the same run (*Also keep at conv.*); watch conversion
+   curves, the composition along the chain and sequence heatmaps update in real
+   time. In target-Đ mode the log
+   compares the simulated Đ with the target after block 1.
 2. **Analysis** — load a simulated or externally generated CSV ensemble and
    visualise positional, compositional, and sequence-level metrics, including
    **SD Metrics** (see below).
 3. **3D Descriptor Space** — place multiple ensembles in a 3-D (κ*, ⟨L⟩, U)
    descriptor space, adapted from Guzman et al. so that copolymers,
    terpolymers and tetrapolymers share one scale, with three 2-D projections.
-4. **Batch Simulator** — sweep one or two parameters across a grid, running a full
-   simulation at each point. Runs are distributed across CPU cores.
+4. **Batch Simulator** — sweep the monomer feed of one block (a linear scan of
+   one monomer or a grid over several), a reactivity ratio, a block's DP or
+   conversion, the target Đ or Ctr, running a full simulation at each point,
+   with dispersity set as in the Simulator (target Đ, Ctr or ideal exchange).
+   Runs go to the background (cancel at any time) and can use all CPU cores. Each
+   point writes its chain CSV; `batch_summary.csv` collects composition, DPn, Đ,
+   κ*, U, ⟨L⟩ and, for two monomers, structural deviation, one row per point;
+   a plot shows the descriptors against the scanned value, and the whole scan
+   can be added to the 3D Descriptor Space.
 
 ### Headless / command line
 
@@ -168,8 +180,10 @@ three dots next to the file, and choose *Keep*, then *Keep anyway*.
 
 ## Reactivity-ratio library
 
-The program ships a curated reactivity-ratio library compiled from the primary
-literature (128 determinations for 47 monomers, each with its reference). Browse it under
+The program ships a reactivity-ratio library with 544 determinations for 58
+monomers, each with its primary reference: 128 curated by the authors and 416
+from the Polymer Handbook table for 24 key monomers (high-confidence DOIs only).
+Browse it under
 **Help → Reactivity Ratio Library**; fill r_ij with **From library…**; add
 your own tables locally with **Add library file…**. Details:
 [`docs/REACTIVITY_LIBRARY.md`](docs/REACTIVITY_LIBRARY.md).
@@ -244,11 +258,12 @@ python tools/set_release_info.py --org <org>   # fill in the repository URLs
 
 ## Citing
 
-If you use Compositional Suite in published work, please cite the accompanying paper.
+If you use Compositional Suite in published work, please cite the software and
+the version you used. GitHub's *Cite this repository* button (right-hand side of
+the repository page, from [`CITATION.cff`](CITATION.cff)) gives the reference in
+APA and BibTeX format; *Help → How to Cite* in the program gives the same.
 
-A paper describing Compositional Suite is in preparation. Until it is published,
-please cite the software itself using the metadata in [`CITATION.cff`](CITATION.cff)
-(GitHub's *Cite this repository* button).
+Each release is archived on [Zenodo](https://zenodo.org), which gives it a DOI.
 
 ---
 
@@ -256,4 +271,4 @@ please cite the software itself using the metadata in [`CITATION.cff`](CITATION.
 
 [MIT](LICENSE). Copyright © 2026 Technical University of Denmark.
 
-This version of the software (Compositional Suite 1.0.0) was developed by Charalampos Sideris, PhD Student, Department of Health Technology, and Anton A. A. Autzen, Associate Professor, Department of Health Technology.
+This version of the software (Compositional Suite 1.1.0) was developed by Charalampos Sideris, PhD Student, Department of Health Technology, and Anton A. A. Autzen, Associate Professor, Department of Health Technology.

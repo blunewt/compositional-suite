@@ -42,7 +42,9 @@ def run_blocks(params: dict, blocks: list):
     Args:
         params: dict accepted by ``SimulationEngine`` (N_MONs, N_CHAINs,
                 R_values, Ctr).
-        blocks: list of {mrs, dp, conversion, purge} dicts.
+        blocks: list of {mrs, dp, conversion, purge[, snapshots]} dicts; the
+                ensembles at ``snapshots`` (conversions in %) are kept in
+                ``engine.snapshots``.
 
     Returns:
         (engine, statuses, block_plot) where
@@ -57,17 +59,83 @@ def run_blocks(params: dict, blocks: list):
         mrs = list(b["mrs"])
         dp = int(b["dp"])
         conv = float(b["conversion"])
+        snaps = b.get("snapshots")
         if i == 0:
-            conv_hist, amounts_hist, status = eng.initialize_chains(mrs, dp, conv)
+            conv_hist, amounts_hist, status = eng.initialize_chains(mrs, dp, conv,
+                                                                    snapshots=snaps)
         else:
             conv_hist, amounts_hist, status = eng.add_new_block(
-                mrs, dp, conv, purge_monomers=bool(b.get("purge", False))
+                mrs, dp, conv, purge_monomers=bool(b.get("purge", False)), snapshots=snaps
             )
         statuses.append(status)
         block_plot.append(
             (conv_hist, amounts_hist, list(eng.initial_monomer_amounts_in_block))
         )
     return eng, statuses, block_plot
+
+
+# ---------------------------------------------------------------------------
+# Per-ensemble summary (one row per batch scan point)
+# ---------------------------------------------------------------------------
+
+def ensemble_summary(chains: list, n_mons: int, with_sd: bool = True) -> dict:
+    """
+    The numbers a batch summary reports for one ensemble: chain count, DPn,
+    dispersity, composition, the descriptors kappa*, U and <L>, and for
+    two-monomer ensembles the structural deviation against the best-matching
+    standard target.
+
+    ``analysis`` (pandas) and ``sd_metrics`` are imported here rather than at
+    module level, so workers that only simulate stay light; a worker process
+    pays the import once.
+    """
+    from . import analysis
+    row = {"n_chains": len(chains)}
+    if not chains:
+        return row
+    pdi = analysis.calculate_pdi(chains)
+    row["DPn"] = float(pdi["Mn_DP"])
+    row["dispersity"] = float(pdi["PDI"])
+    counts = np.bincount(np.concatenate([np.asarray(c, dtype=np.int64) for c in chains]),
+                         minlength=n_mons + 1)[1:n_mons + 1]
+    total = max(int(counts.sum()), 1)
+    for i, c in enumerate(counts):
+        row[f"F_M{i + 1}"] = float(c) / total
+    row["kappa_star"] = float(analysis.calculate_kappa_metrics(chains)["kappa_star"])
+    row["U"] = float(analysis.calculate_uncertainty_coefficient(chains))
+    row["mean_run_length"] = float(analysis.calculate_mean_run_length(chains))
+    if with_sd and n_mons == 2:
+        from . import sd_metrics
+        try:
+            ev = sd_metrics.evaluate(chains)
+        except ValueError as exc:                # e.g. a homopolymer
+            row["SD_note"] = str(exc)
+        else:
+            best = min(ev.targets.values(), key=lambda m: m.sd_mean)
+            row["SD_best_target"] = best.name
+            row["SD_mean"] = float(best.sd_mean)
+            row["SD_frac_excellent"] = float(best.frac_excellent)
+            row["SD_frac_poor"] = float(best.frac_poor)
+            if ev.best_f_Gr is not None:
+                row["SD_best_fGr_scan"] = float(ev.best_f_Gr)
+    return row
+
+
+def resolve_target_dispersity(target_pdi: float, blocks: list) -> float:
+    """
+    Ctr that gives ``target_pdi`` for block 1 (closed-form dispersity law), as
+    the Simulator does. Raises ValueError when the target lies at or below the
+    Poisson floor for that block.
+    """
+    b0 = blocks[0]
+    ctr = simulation_engine.ctr_for_target_dispersity(
+        float(target_pdi), float(b0["dp"]), float(b0["conversion"]))
+    if ctr is None:
+        floor = simulation_engine.dispersity_floor(float(b0["dp"]), float(b0["conversion"]))
+        raise ValueError(f"target dispersity {target_pdi:.3f} is unreachable for block 1 "
+                         f"(DP {b0['dp']}, {b0['conversion']}% conversion): the narrowest "
+                         f"possible is {floor:.4f}")
+    return float(ctr)
 
 
 # ---------------------------------------------------------------------------
@@ -90,6 +158,10 @@ def run_batch_point(task: dict) -> dict:
         prune_dp       – minimum DP for export
         output_dir     – where to write the CSV (or None to skip writing)
         index          – 0-based scan index (echoed back for ordering)
+        target_pdi     – optional: solve Ctr for this block-1 dispersity
+                         (overrides params["Ctr"])
+        summary        – optional (default True): compute ``ensemble_summary``
+        with_sd        – optional (default True): include SD in the summary
     """
     params = dict(task["params"])  # copy so we can mutate the seed per-task
     blocks = task["blocks"]
@@ -117,6 +189,11 @@ def run_batch_point(task: dict) -> dict:
             nb["mrs"] = scan_mrs
         eff_blocks.append(nb)
 
+    target_pdi = task.get("target_pdi")
+    if target_pdi is not None:
+        params["Ctr"] = resolve_target_dispersity(target_pdi, eff_blocks)
+        ctr = params["Ctr"]
+
     eng, statuses, block_plot = run_blocks(params, eff_blocks)
 
     conv_hist, amounts_hist, initial_amounts = block_plot[scan_block_idx]
@@ -125,8 +202,17 @@ def run_batch_point(task: dict) -> dict:
     csv_path = None
     if chains and output_dir:
         mrs_tag = "_".join(f"{m:.1f}" for m in scan_mrs)
+        scan = task.get("scan") or {}
+        scan_tag = ""
+        if scan.get("parameter") not in (None, "feed"):
+            # Points of a non-feed scan share the feed: name them by the scanned value.
+            short = {"r": "r", "dp": "DP", "conversion": "conv",
+                     "target_dispersity": "D", "ctr": "Ctr"}.get(scan["parameter"], "x")
+            if scan["parameter"] == "r":
+                short = scan.get("label", "r").split(" ")[0]
+            scan_tag = f"_scan{short}{scan['value']:.4g}"
         fname = (f"NM{n_mons}_NC{n_chains}_B{len(blocks)}"
-                 f"_MRs_{mrs_tag}_Ctr{recipe_io.ctr_tag(ctr)}.csv")
+                 f"_MRs_{mrs_tag}{scan_tag}_Ctr{recipe_io.ctr_tag(ctr)}.csv")
         csv_path = os.path.join(output_dir, fname)
         meta = recipe_io.build_dataset_metadata(
             {"n_monomers": n_mons, "n_chains": n_chains,
@@ -136,9 +222,16 @@ def run_batch_point(task: dict) -> dict:
              "r_sources": task.get("r_sources")},
             [dict(b) for b in eng.block_history],
             extra={"scan_block": scan_block_idx + 1,
-                   "scan_mrs": [round(m, 2) for m in scan_mrs]},
+                   "scan_mrs": [round(m, 2) for m in scan_mrs],
+                   **({"scan": dict(task["scan"])} if task.get("scan") else {}),
+                   **({"target_dispersity": float(target_pdi)}
+                      if target_pdi is not None else {})},
         )
         recipe_io.write_chains_csv(csv_path, chains, metadata=meta)
+
+    summary = None
+    if task.get("summary", True):
+        summary = ensemble_summary(chains, n_mons, with_sd=task.get("with_sd", True))
 
     return {
         "index": task.get("index", 0),
@@ -149,7 +242,54 @@ def run_batch_point(task: dict) -> dict:
         "statuses": statuses,
         "n_exported": len(chains),
         "csv_path": csv_path,
+        "ctr": recipe_io.ctr_to_json(ctr),
+        "seed": effective_seed,
+        "summary": summary,
+        "scan": dict(task["scan"]) if task.get("scan") else None,
     }
+
+
+_SUMMARY_TAIL = ("n_chains", "DPn", "dispersity")
+_SUMMARY_DESCRIPTORS = ("kappa_star", "U", "mean_run_length")
+_SUMMARY_SD = ("SD_best_target", "SD_mean", "SD_frac_excellent", "SD_frac_poor",
+               "SD_best_fGr_scan", "SD_note")
+
+
+def write_batch_summary(path: str, results: list, n_mons: int, metadata: dict = None) -> list:
+    """
+    Writes one CSV row per scan point (in scan order) and, with ``metadata``,
+    a ``.meta.json`` sidecar holding the batch recipe. Returns the column names.
+    """
+    import csv
+    import json
+    rows = sorted(results, key=lambda r: r["index"])
+    scanned = next((r["scan"] for r in rows if r.get("scan")), None)
+    scan_cols = ["scan_parameter", "scan_value"] if scanned else []
+    cols = (["scan_point"] + scan_cols + [f"feed_M{i + 1}" for i in range(n_mons)] + ["Ctr", "seed"]
+            + list(_SUMMARY_TAIL) + [f"F_M{i + 1}" for i in range(n_mons)]
+            + list(_SUMMARY_DESCRIPTORS))
+    if any(any(k in (r.get("summary") or {}) for k in _SUMMARY_SD) for r in rows):
+        cols += list(_SUMMARY_SD)
+    cols.append("chains_csv")
+    with open(path, "w", newline="", encoding="utf-8") as f:
+        w = csv.writer(f)
+        w.writerow(cols)
+        for r in rows:
+            summ = r.get("summary") or {}
+            vals = {"scan_point": r["index"] + 1, "Ctr": r.get("ctr"), "seed": r.get("seed"),
+                    "chains_csv": os.path.basename(r["csv_path"]) if r.get("csv_path") else ""}
+            vals.update({f"feed_M{i + 1}": m for i, m in enumerate(r["mrs"])})
+            if r.get("scan"):
+                vals.update(scan_parameter=r["scan"].get("label", r["scan"].get("parameter")),
+                            scan_value=float(r["scan"]["value"]))
+            vals.update(summ)
+            w.writerow(["" if vals.get(c) is None else
+                        (f"{vals[c]:.6g}" if isinstance(vals[c], float) else vals[c])
+                        for c in cols])
+    if metadata:
+        with open(recipe_io.sidecar_path(path), "w", encoding="utf-8") as jf:
+            json.dump(metadata, jf, indent=2)
+    return cols
 
 
 # ---------------------------------------------------------------------------
@@ -189,6 +329,14 @@ def run_from_recipe(recipe: dict, out_dir: str, prune_dp: int = None,
         eng.block_history,
     )
     recipe_io.write_chains_csv(csv_path, chains, metadata=meta)
+    for snap in eng.snapshots:
+        snap_chains = [c for c in snap["chains"] if len(c) >= prune]
+        name = f"chains_block{snap['block']}_at{snap['requested']:g}pct.csv"
+        snap_meta = dict(meta, blocks=[dict(b) for b in eng.block_history[:snap["block"]]],
+                         snapshot={"block": snap["block"], "requested": snap["requested"],
+                                   "conversion": round(snap["conversion"], 3)})
+        snap_meta["blocks"][-1]["conversion"] = round(snap["conversion"], 3)
+        recipe_io.write_chains_csv(os.path.join(out_dir, name), snap_chains, metadata=snap_meta)
     return eng, statuses, chains, csv_path
 
 
@@ -250,6 +398,9 @@ def main(argv=None) -> int:
 
     print(f"Wrote {len(chains)} chains to {csv_path}")
     print(f"Metadata sidecar: {recipe_io.sidecar_path(csv_path)}")
+    if eng.snapshots:
+        print(f"Snapshots: {len(eng.snapshots)} file(s) chains_block*_at*pct.csv "
+              f"(the same recipe stopped at those conversions)")
 
     if not args.quiet and chains:
         # analysis is only imported here (main process), keeping workers light.

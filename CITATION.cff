@@ -9,10 +9,24 @@ authors:
   - family-names: Autzen
     given-names: "Anton A. A."
     affiliation: "Department of Health Technology, Technical University of Denmark"
-version: 1.0.0   # version of the first public release; must match the tag
+version: 1.1.0   # must match the release tag
 license: MIT
 repository-code: "https://github.com/blunewt/compositional-suite"
-# doi: 10.5281/zenodo.XXXXXXX   # add once Zenodo issues the DOI
+# doi: 10.5281/zenodo.XXXXXXX   # added after Zenodo archives the release: the concept (all-versions) DOI
+abstract: >-
+  Compositional Suite simulates controlled (RAFT-type) radical copolymerization
+  chain by chain with a kinetic Monte Carlo model and analyses the resulting
+  monomer sequences: composition and compositional drift, chain-length
+  distribution, positional profiles, structural deviation from ideal gradient
+  and block targets, and the sequence descriptors kappa*, U and mean run length,
+  comparable across numbers of monomers. Desktop application and command-line tool.
+keywords:
+  - polymer chemistry
+  - copolymerization
+  - RAFT polymerization
+  - Monte Carlo simulation
+  - monomer sequence
+  - reactivity ratios
 references:
   - type: article
     title: "Practical Prediction of Heteropolymer Composition and Drift"

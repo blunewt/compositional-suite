@@ -21,6 +21,13 @@ def test_notice_in_package_license_and_readme():
     assert NOTICE in open(os.path.join(ROOT, "README.md"), encoding="utf-8").read()
 
 
+def test_license_and_readme_name_the_current_version():
+    """The DTU "This version of the software (...)" line must follow __version__."""
+    line = f"(Compositional Suite {cs.__version__})"
+    for name in ("LICENSE", "README.md"):
+        assert line in open(os.path.join(ROOT, name), encoding="utf-8").read(), name
+
+
 def _load(name, rel):
     spec = importlib.util.spec_from_file_location(name, os.path.join(ROOT, *rel))
     mod = importlib.util.module_from_spec(spec)

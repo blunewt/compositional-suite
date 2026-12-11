@@ -42,7 +42,7 @@ import multiprocessing
 import numpy as np
 import pandas as pd
 import itertools
-from concurrent.futures import ProcessPoolExecutor, as_completed
+from concurrent.futures import ProcessPoolExecutor
 
 from PyQt5.QtWidgets import (
     QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout, QGridLayout,
@@ -58,7 +58,6 @@ from matplotlib.backends.backend_qt5agg import FigureCanvasQTAgg as FigureCanvas
 from matplotlib.figure import Figure
 import matplotlib.pyplot as plt
 from matplotlib.lines import Line2D
-from scipy.interpolate import interp1d
 
 plt.rcParams['font.family'] = ['DejaVu Sans', 'Segoe UI', 'Arial', 'sans-serif']
 
@@ -85,6 +84,15 @@ logging.basicConfig(
     format='%(asctime)s  %(levelname)-8s  %(name)s  %(message)s',
 )
 logger = logging.getLogger(__name__)
+
+
+def _tight_layout(fig):
+    """tight_layout without the warning about inset or 3D axes it cannot place
+    (those axes keep their own positions, which is what we want)."""
+    import warnings
+    with warnings.catch_warnings():
+        warnings.filterwarnings("ignore", message=".*not compatible with tight_layout.*")
+        fig.tight_layout()
 
 # ---------------------------------------------------------------------------
 # Named constants 
@@ -136,23 +144,36 @@ APP_LICENSE = "MIT License"
 APP_REPO_URL = __url__
 APP_AUTHORS = __authors__
 
-# Citation template. Replace the placeholders with the published reference
-# (and DOI) once the Compositional Suite paper is out.
+# Citation of the software itself (Help > How to Cite). The title is the one
+# in CITATION.cff, which Zenodo uses for the archived record (a test keeps the
+# two equal). The DOI is not built in: Zenodo issues it only after a release
+# is published, so the dialog points to the repository, where the README and
+# CITATION.cff carry it.
+CITATION_TITLE = ("Compositional Suite: Monte Carlo simulation of multi-block radical "
+                  "copolymerization and sequence architecture analysis")
 CITATION_PLAIN = (
-    f"{APP_AUTHORS} ({{year}}). {APP_NAME}: a Monte-Carlo simulator for radical "
-    "copolymerization sequence analysis (Version {version}) [Computer software]. "
-    f"{APP_REPO_URL}"
+    f"{APP_AUTHORS} ({{year}}). {CITATION_TITLE} (Version {{version}}) "
+    f"[Computer software]. {APP_REPO_URL}"
 )
 CITATION_BIBTEX = (
     "@software{{compositional_suite_{year},\n"
     "  author  = {{{authors}}},\n"
-    "  title   = {{{name}: a Monte-Carlo simulator for radical "
-    "copolymerization sequence analysis}},\n"
+    "  title   = {{{title}}},\n"
     "  version = {{{version}}},\n"
     "  year    = {{{year}}},\n"
     "  url     = {{{url}}}\n"
     "}}"
 )
+
+
+def citation_texts(year):
+    """Plain and BibTeX citation of this version (BibTeX separates authors with 'and')."""
+    plain = CITATION_PLAIN.format(year=year, version=APP_VERSION)
+    bibtex = CITATION_BIBTEX.format(
+        year=year, authors=" and ".join(a.strip() for a in APP_AUTHORS.split(",")),
+        title=CITATION_TITLE, version=APP_VERSION, url=APP_REPO_URL,
+    )
+    return plain, bibtex
 
 
 # ---------------------------------------------------------------------------
@@ -188,8 +209,9 @@ class _SimWorker(QThread):
     error = pyqtSignal(str)
 
     def __init__(self, engine, mrs, block_len, conversion, is_first_block,
-                 purge_monomers=False, parent=None):
+                 purge_monomers=False, snapshots=None, parent=None):
         super().__init__(parent)
+        self._snapshots = snapshots
         self._engine = engine
         self._mrs = mrs
         self._block_len = block_len
@@ -201,12 +223,13 @@ class _SimWorker(QThread):
         try:
             if self._is_first_block:
                 result = self._engine.initialize_chains(
-                    self._mrs, self._block_len, self._conversion
+                    self._mrs, self._block_len, self._conversion,
+                    snapshots=self._snapshots,
                 )
             else:
                 result = self._engine.add_new_block(
                     self._mrs, self._block_len, self._conversion,
-                    purge_monomers=self._purge_monomers,
+                    purge_monomers=self._purge_monomers, snapshots=self._snapshots,
                 )
             self.finished.emit(*result)
         except Exception as exc:
@@ -244,6 +267,93 @@ class _AnalysisWorker(QThread):
             self.error.emit(str(exc))
 
 
+class _BatchWorker(QThread):
+    """
+    Runs the scan points of a batch off the UI thread, sequentially or on a
+    process pool, and reports each finished point. ``cancel()`` stops new
+    points from starting; points already running on the pool are finished
+    (a process cannot be interrupted mid-simulation) and still reported.
+    """
+    point_done = pyqtSignal(object)             # result dict of run_batch_point
+    point_failed = pyqtSignal(int, str)         # scan index, message
+    progress = pyqtSignal(int, int)             # done, total
+    message = pyqtSignal(str)
+    all_done = pyqtSignal(bool)                 # cancelled?
+
+    def __init__(self, tasks, parallel, parent=None):
+        super().__init__(parent)
+        self._tasks = tasks
+        self._parallel = parallel
+        self._cancel = False
+
+    def cancel(self):
+        self._cancel = True
+
+    @property
+    def cancelled(self):
+        return self._cancel
+
+    def _run_sequential(self, total):
+        done = 0
+        for t in self._tasks:
+            if self._cancel:
+                break
+            self.message.emit(f"Run {t['index'] + 1}/{total}: scan MRs "
+                              f"{[round(m, 2) for m in t['scan_mrs']]}")
+            try:
+                self.point_done.emit(headless.run_batch_point(t))
+            except Exception as exc:
+                self.point_failed.emit(t["index"], str(exc))
+            done += 1
+            self.progress.emit(done, total)
+
+    def _run_parallel(self, total):
+        done = 0
+        # "spawn" on every platform: Windows and macOS use it anyway, and forking
+        # this multi-threaded (Qt) process on Linux can deadlock the child.
+        executor = ProcessPoolExecutor(mp_context=multiprocessing.get_context("spawn"))
+        try:
+            futures = {executor.submit(headless.run_batch_point, t): t["index"]
+                       for t in self._tasks}
+            pending = set(futures)
+            while pending:
+                if self._cancel:
+                    running = sum(1 for f in pending if f.running())
+                    for f in pending:
+                        f.cancel()
+                    if running:
+                        self.message.emit(f"Cancelling: finishing the {running} "
+                                          f"point(s) already running...")
+                    pending = {f for f in pending if not f.cancelled()}
+                    if not pending:
+                        break
+                finished = [f for f in pending if f.done()]
+                if not finished:
+                    self.msleep(50)
+                    continue
+                for fut in finished:
+                    pending.discard(fut)
+                    try:
+                        self.point_done.emit(fut.result())
+                    except Exception as exc:
+                        self.point_failed.emit(futures[fut], str(exc))
+                    done += 1
+                    self.progress.emit(done, total)
+        finally:
+            executor.shutdown(wait=True, cancel_futures=True)
+
+    def run(self):
+        total = len(self._tasks)
+        try:
+            if self._parallel:
+                self._run_parallel(total)
+            else:
+                self._run_sequential(total)
+        except Exception as exc:                       # pool failure, not one point
+            self.message.emit(f"ERROR: batch run failed: {exc}")
+        self.all_done.emit(self._cancel)
+
+
 # ===========================================================================
 # Main application
 # ===========================================================================
@@ -273,6 +383,7 @@ class CompositionalSuiteApp(QMainWindow):
         # State
         self.loaded_polymers = None
         self.loaded_filename = ""
+        self.loaded_metadata = None      # provenance of the ensemble in the Analysis tab
         self.max_monomers_for_analysis = _MAX_MONOMERS
         self.last_conv_hist = None
         self.last_amounts_hist = None
@@ -597,15 +708,19 @@ class CompositionalSuiteApp(QMainWindow):
             "<li><b>Simulator</b> — set reactivity ratios, feed and Ctr, then "
             "<i>Polymerize</i> one or more blocks. Optionally goal-seek a target "
             "dispersity (Đ).</li>"
-            "<li><b>Analysis</b> — PDI, composition, run-length, eigen and SD "
+            "<li><b>Analysis</b> — dispersity, composition, run lengths, descriptors and SD "
             "metrics. Updates automatically after every simulation block; you "
             "can also load a chain CSV directly.</li>"
             "<li><b>3D Descriptor Space</b> — map ensembles into (κ*, ⟨L⟩, U) "
             "space, comparable across numbers of monomers. Every Simulator block is "
             "added automatically; double-click a name or group to edit it; export "
             "SVG, CSV, all ensembles as one ZIP, or an interactive 3-D HTML.</li>"
-            "<li><b>Batch Simulator</b> — sweep a monomer ratio across a block "
-            "recipe; runs in parallel across CPU cores when enabled.</li>"
+            "<li><b>Batch Simulator</b> — sweep the feed, a reactivity ratio, a "
+            "block's DP or conversion, the target Đ or Ctr, with dispersity set as "
+            "in the Simulator; runs in the "
+            "background (the Run button cancels) and in parallel when enabled. "
+            "A summary table and <i>batch_summary.csv</i> give composition, "
+            "DPn, Đ, κ*, U, ⟨L⟩ and SD per scan point.</li>"
             "</ul>"
 
             "<h4>Recipes</h4>"
@@ -648,25 +763,25 @@ class CompositionalSuiteApp(QMainWindow):
 
     def show_how_to_cite(self):
         """Shows a citation template (plain + BibTeX) for Compositional Suite."""
-        year = datetime.datetime.now().year
-        plain = CITATION_PLAIN.format(year=year, version=APP_VERSION)
-        bibtex = CITATION_BIBTEX.format(
-            year=year, authors=APP_AUTHORS, name=APP_NAME,
-            version=APP_VERSION, url=APP_REPO_URL,
-        )
+        plain, bibtex = citation_texts(datetime.datetime.now().year)
 
         dialog = QDialog(self)
         dialog.setWindowTitle("How to Cite")
-        dialog.setMinimumSize(620, 420)
+        dialog.setMinimumSize(680, 500)
         layout = QVBoxLayout(dialog)
-        layout.addWidget(QLabel(
-            "If Compositional Suite contributes to published work, please cite it. "
-            "Update this template with the paper reference and DOI once available."
-        ))
+        intro = QLabel(
+            "If Compositional Suite contributes to published work, please cite the "
+            "software and the version you used. Each release is archived on Zenodo "
+            "with its own DOI, listed on the repository page: "
+            f"<a href='{APP_REPO_URL}'>{APP_REPO_URL}</a>"
+        )
+        intro.setWordWrap(True)
+        intro.setOpenExternalLinks(True)
+        layout.addWidget(intro)
         layout.addWidget(QLabel("<b>Citation</b>"))
         plain_view = QTextEdit()
         plain_view.setReadOnly(True)
-        plain_view.setMaximumHeight(90)
+        plain_view.setMaximumHeight(120)
         plain_view.setPlainText(plain)
         layout.addWidget(plain_view)
 
@@ -855,7 +970,7 @@ class CompositionalSuiteApp(QMainWindow):
         self.analysis_tab_positional = QWidget()
         self.analysis_tab_distributions = QWidget()
         self.analysis_tab_sd = QWidget()
-        self.analysis_plot_tabs.addTab(self.analysis_tab_positional, "Positional & Sequence")
+        self.analysis_plot_tabs.addTab(self.analysis_tab_positional, "Positional && Sequence")
         self.analysis_plot_tabs.addTab(self.analysis_tab_distributions, "Distribution Analysis")
         self.analysis_plot_tabs.addTab(self.analysis_tab_sd, "SD Metrics")
 
@@ -883,7 +998,7 @@ class CompositionalSuiteApp(QMainWindow):
         controls_panel.setFixedWidth(450)
         controls_layout = QVBoxLayout(controls_panel)
 
-        load_group = QGroupBox("1. Load & Analyze")
+        load_group = QGroupBox("1. Load && Analyze")
         load_layout = QVBoxLayout(load_group)
 
         group_layout = QHBoxLayout()
@@ -978,7 +1093,7 @@ class CompositionalSuiteApp(QMainWindow):
         self.batch_canvas = FigureCanvas(self.batch_fig)
         self.batch_ax = self.batch_fig.add_subplot(111)
 
-        status_group = QGroupBox("Log & Controls")
+        status_group = QGroupBox("Log && Controls")
         status_layout = QVBoxLayout(status_group)
         self.batch_log_text = QTextEdit()
         self.batch_log_text.setReadOnly(True)
@@ -991,7 +1106,14 @@ class CompositionalSuiteApp(QMainWindow):
         self.run_batch_btn = QPushButton("Run Batch Simulation")
         self.run_batch_btn.clicked.connect(self.run_batch_simulation)
         self.run_batch_btn.setFixedHeight(40)
-        button_layout.addWidget(self.run_batch_btn)
+        button_layout.addWidget(self.run_batch_btn, 3)
+        self.batch_to_cs_btn = QPushButton("Add scan to 3D Descriptor Space")
+        self.batch_to_cs_btn.setToolTip("Loads every scan point's chain file into the "
+                                        "3D Descriptor Space as one group.")
+        self.batch_to_cs_btn.setFixedHeight(40)
+        self.batch_to_cs_btn.setEnabled(False)
+        self.batch_to_cs_btn.clicked.connect(self.add_batch_to_descriptor_space)
+        button_layout.addWidget(self.batch_to_cs_btn, 1)
 
         status_layout.addWidget(QLabel("Batch Log:"))
         status_layout.addWidget(self.batch_log_text)
@@ -999,7 +1121,18 @@ class CompositionalSuiteApp(QMainWindow):
         status_layout.addWidget(self.batch_progress_bar)
         status_layout.addLayout(button_layout)
 
-        right_layout.addWidget(self.batch_canvas)
+        # Results: the occurrence plot and a table with one row per scan point.
+        self.batch_result_tabs = QTabWidget()
+        self.batch_result_tabs.addTab(self.batch_canvas, "Incorporation vs conversion")
+        self.batch_summary_table = QTableWidget(0, 0)
+        self.batch_summary_table.setEditTriggers(QAbstractItemView.NoEditTriggers)
+        self.batch_summary_table.setAlternatingRowColors(True)
+        self.batch_summary_table.verticalHeader().setVisible(False)   # "Point" column instead
+        self.batch_result_tabs.addTab(self.batch_summary_table, "Summary per scan point")
+        self.batch_desc_fig = Figure(figsize=(10, 6))
+        self.batch_desc_canvas = FigureCanvas(self.batch_desc_fig)
+        self.batch_result_tabs.addTab(self.batch_desc_canvas, "Descriptors vs scan")
+        right_layout.addWidget(self.batch_result_tabs)
         right_layout.addWidget(status_group)
         right_layout.setStretch(0, 3)
         right_layout.setStretch(1, 1)
@@ -1109,6 +1242,14 @@ class CompositionalSuiteApp(QMainWindow):
         param_layout.addWidget(self.conv_spin, 1, 1)
         param_layout.addWidget(QLabel("Prune DP <:"), 2, 0)
         param_layout.addWidget(self.prune_spin, 2, 1)
+        self.snapshot_edit = QLineEdit()
+        self.snapshot_edit.setPlaceholderText("e.g. 50, 70, 90")
+        self.snapshot_edit.setToolTip(
+            "Conversions (%) below the block's conversion at which the ensemble is also\n"
+            "kept: the same recipe stopped earlier, from one run. Each is added to the\n"
+            "3D Descriptor Space next to the final ensemble.")
+        param_layout.addWidget(QLabel("Also keep at conv. (%):"), 3, 0)
+        param_layout.addWidget(self.snapshot_edit, 3, 1)
         layout.addLayout(param_layout)
 
         # Ctr is indexed by terminal monomer, so it needs one input per monomer
@@ -1125,7 +1266,21 @@ class CompositionalSuiteApp(QMainWindow):
         )
         self.ctr_layout = QGridLayout(self.ctr_group_box)
         layout.addWidget(self.ctr_group_box)
-        layout.addWidget(self.ctr_ideal_check)
+        ctr_row = QHBoxLayout()
+        ctr_row.addWidget(self.ctr_ideal_check)
+        ctr_row.addStretch(1)
+        self.ctr_raft_btn = QPushButton("From RAFT agent…")
+        self.ctr_raft_btn.setToolTip(
+            "Fill Ctr from published transfer constants of RAFT agents\n"
+            "(Moad, Rizzardo and Thang 2008; primary references listed).")
+        self.ctr_raft_btn.clicked.connect(self.fill_ctr_from_raft_agent)
+        ctr_row.addWidget(self.ctr_raft_btn)
+        layout.addLayout(ctr_row)
+        self.ctr_source_label = QLabel("")
+        self.ctr_source_label.setWordWrap(True)
+        layout.addWidget(self.ctr_source_label)
+        self.target_pdi_check.toggled.connect(lambda *_: self._update_ctr_source_label())
+        self.ctr_ideal_check.toggled.connect(lambda *_: self._update_ctr_source_label())
 
         self.retain_monomers_checkbox = QCheckBox("Retain residual monomers before next block")
         layout.addWidget(self.retain_monomers_checkbox)
@@ -1160,8 +1315,31 @@ class CompositionalSuiteApp(QMainWindow):
 
         self.controls_layout.addWidget(group_box)
 
+    _POSITION_PLOTS = ("Composition along chain", "Monomer density (absolute position)")
+
+    def _draw_position_plot(self, polymer_arrays, n_mons):
+        """Draws the Simulator's positional panel in the selected form."""
+        if self.position_plot_combo.currentIndex() == 1:
+            plotting.plot_mirrored_kde(self.ax_pos_density, polymer_arrays, n_mons)
+        else:
+            plotting.plot_composition_profile(self.ax_pos_density, polymer_arrays, n_mons)
+
+    def trigger_position_plot_update(self):
+        """Redraws the positional panel when its selector changes."""
+        if self.engine and self.engine.polymerArray and self.is_initialized:
+            self._draw_position_plot([p.asArray() for p in self.engine.polymerArray],
+                                     self.engine.N_MONs)
+            self.sim_canvas.draw()
+        else:
+            self.ax_pos_density.set_title(self._position_plot_title())
+            self.sim_canvas.draw()
+
+    def _position_plot_title(self):
+        return ("Monomer Positional Density" if self.position_plot_combo.currentIndex() == 1
+                else "Composition Along the Chain")
+
     def create_log_export_group(self):
-        group_box = QGroupBox("3. Log, Export & Reset")
+        group_box = QGroupBox("3. Log, Export && Reset")
         layout = QVBoxLayout(group_box)
 
         self.show_absolute_consumption_check = QCheckBox("Show Absolute Monomer Amounts")
@@ -1169,6 +1347,19 @@ class CompositionalSuiteApp(QMainWindow):
             self.trigger_consumption_plot_update
         )
         layout.addWidget(self.show_absolute_consumption_check)
+
+        pos_row = QHBoxLayout()
+        pos_row.addWidget(QLabel("Position plot:"))
+        self.position_plot_combo = QComboBox()
+        self.position_plot_combo.addItems(list(self._POSITION_PLOTS))
+        self.position_plot_combo.setToolTip(
+            "Composition along chain: fraction of each monomer at each normalised "
+            "position (0 = first unit, 1 = last), for any number of monomers.\n"
+            "Monomer density: counts against absolute position; the curves fall off "
+            "where fewer chains are long enough to reach.")
+        self.position_plot_combo.currentIndexChanged.connect(self.trigger_position_plot_update)
+        pos_row.addWidget(self.position_plot_combo, 1)
+        layout.addLayout(pos_row)
 
         self.log_text = QTextEdit()
         self.log_text.setReadOnly(True)
@@ -1277,19 +1468,39 @@ class CompositionalSuiteApp(QMainWindow):
         outer.addLayout(row)
         self.batch_controls_layout.addWidget(self.rr_group_box_batch)
 
+    # What a batch can scan; feed is the original composition scan.
+    _SCAN_PARAMS = ("Feed (monomer ratios)", "Reactivity ratio", "Block DP",
+                    "Block conversion (%)", "Target dispersity Đ",
+                    "Chain transfer constant Ctr")
+    _SCAN_KEYS = ("feed", "r", "dp", "conversion", "target_dispersity", "ctr")
+    # (start, end, log spacing) proposed when a parameter is chosen
+    _SCAN_DEFAULTS = {1: (0.1, 10.0, True), 2: (25.0, 200.0, False), 3: (20.0, 99.0, False),
+                      4: (1.05, 1.5, False), 5: (0.5, 1000.0, True)}
+
     def create_scan_setup_group_batch(self):
-        group_box = QGroupBox("2. Composition Scan")
+        group_box = QGroupBox("2. Scan")
         layout = QGridLayout(group_box)
+
+        self.scan_param_combo = QComboBox()
+        self.scan_param_combo.addItems(list(self._SCAN_PARAMS))
+        self.scan_param_combo.setToolTip(
+            "Quantity varied from one scan point to the next. Everything else follows "
+            "the block recipe and the dispersity setting; a Đ or Ctr scan overrides the "
+            "dispersity setting.")
+        layout.addWidget(QLabel("Scan parameter:"), 0, 0)
+        layout.addWidget(self.scan_param_combo, 0, 1)
 
         self.scan_mode_combo = QComboBox()
         self.scan_mode_combo.addItems(["Linear Scan (One Monomer)", "Custom Grid (N-1)"])
         self.scan_mode_combo.currentIndexChanged.connect(self.toggle_scan_mode_ui)
-        layout.addWidget(QLabel("Scan Mode:"), 0, 0)
-        layout.addWidget(self.scan_mode_combo, 0, 1)
+        self.scan_mode_label = QLabel("Scan Mode:")
+        layout.addWidget(self.scan_mode_label, 1, 0)
+        layout.addWidget(self.scan_mode_combo, 1, 1)
 
         self.scan_block_combo = QComboBox()
-        layout.addWidget(QLabel("Scan Target Block:"), 1, 0)
-        layout.addWidget(self.scan_block_combo, 1, 1)
+        self.scan_block_label = QLabel("Scan Target Block:")
+        layout.addWidget(self.scan_block_label, 2, 0)
+        layout.addWidget(self.scan_block_combo, 2, 1)
 
         self.scan_monomer_label = QLabel("Scan Monomer:")
         self.scan_monomer_combo = QComboBox()
@@ -1306,14 +1517,39 @@ class CompositionalSuiteApp(QMainWindow):
         self.num_steps_spin.setRange(2, _BATCH_SCAN_MAX_STEPS)
         self.num_steps_spin.setValue(5)
 
-        layout.addWidget(self.scan_monomer_label, 2, 0)
-        layout.addWidget(self.scan_monomer_combo, 2, 1)
-        layout.addWidget(self.start_mr_label, 3, 0)
-        layout.addWidget(self.start_mr_spin, 3, 1)
-        layout.addWidget(self.end_mr_label, 4, 0)
-        layout.addWidget(self.end_mr_spin, 4, 1)
-        layout.addWidget(self.num_steps_label, 5, 0)
-        layout.addWidget(self.num_steps_spin, 5, 1)
+        layout.addWidget(self.scan_monomer_label, 3, 0)
+        layout.addWidget(self.scan_monomer_combo, 3, 1)
+        layout.addWidget(self.start_mr_label, 4, 0)
+        layout.addWidget(self.start_mr_spin, 4, 1)
+        layout.addWidget(self.end_mr_label, 5, 0)
+        layout.addWidget(self.end_mr_spin, 5, 1)
+        layout.addWidget(self.num_steps_label, 6, 0)
+        layout.addWidget(self.num_steps_spin, 6, 1)
+
+        # Inputs for a scan of any other parameter.
+        self.scan_r_label = QLabel("Reactivity ratio:")
+        self.scan_r_combo = QComboBox()
+        self.param_start_label = QLabel("Start:")
+        self.param_start_spin = QDoubleSpinBox()
+        self.param_end_label = QLabel("End:")
+        self.param_end_spin = QDoubleSpinBox()
+        for spin in (self.param_start_spin, self.param_end_spin):
+            spin.setRange(0.0001, _MAX_CTR)
+            spin.setDecimals(4)
+        self.param_steps_label = QLabel("Num Steps:")
+        self.param_steps_spin = QSpinBox()
+        self.param_steps_spin.setRange(2, _BATCH_SCAN_MAX_STEPS)
+        self.param_steps_spin.setValue(6)
+        self.param_log_check = QCheckBox("Logarithmic spacing")
+        layout.addWidget(self.scan_r_label, 8, 0)
+        layout.addWidget(self.scan_r_combo, 8, 1)
+        layout.addWidget(self.param_start_label, 9, 0)
+        layout.addWidget(self.param_start_spin, 9, 1)
+        layout.addWidget(self.param_end_label, 10, 0)
+        layout.addWidget(self.param_end_spin, 10, 1)
+        layout.addWidget(self.param_steps_label, 11, 0)
+        layout.addWidget(self.param_steps_spin, 11, 1)
+        layout.addWidget(self.param_log_check, 12, 0, 1, 2)
 
         self.grid_table = QTableWidget()
         self.grid_table.setColumnCount(3)
@@ -1321,20 +1557,81 @@ class CompositionalSuiteApp(QMainWindow):
         self.grid_table.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
         self.grid_table.setSelectionMode(QAbstractItemView.NoSelection)
         self.grid_table.setVisible(False)
-        layout.addWidget(self.grid_table, 6, 0, 1, 2)
+        layout.addWidget(self.grid_table, 7, 0, 1, 2)
 
+        self.scan_param_combo.currentIndexChanged.connect(self._on_scan_param_changed)
         self.batch_controls_layout.addWidget(group_box)
+        self._on_scan_param_changed(0)
+
+    def _on_scan_param_changed(self, index=None, set_defaults=True):
+        """Shows the inputs that belong to the chosen scan parameter."""
+        param = self.scan_param_combo.currentIndex()
+        feed = param == 0
+        grid = feed and self.scan_mode_combo.currentIndex() == 1
+        for w in (self.scan_mode_label, self.scan_mode_combo):
+            w.setVisible(feed)
+        for w in (self.scan_monomer_label, self.scan_monomer_combo,
+                  self.start_mr_label, self.start_mr_spin, self.end_mr_label,
+                  self.end_mr_spin, self.num_steps_label, self.num_steps_spin):
+            w.setVisible(feed and not grid)
+        self.grid_table.setVisible(grid)
+        for w in (self.scan_block_label, self.scan_block_combo):
+            w.setVisible(param in (0, 2, 3))
+        for w in (self.scan_r_label, self.scan_r_combo):
+            w.setVisible(param == 1)
+        for w in (self.param_start_label, self.param_start_spin, self.param_end_label,
+                  self.param_end_spin, self.param_steps_label, self.param_steps_spin,
+                  self.param_log_check):
+            w.setVisible(not feed)
+        if set_defaults and param in self._SCAN_DEFAULTS:
+            start, end, log = self._SCAN_DEFAULTS[param]
+            self.param_start_spin.setValue(start)
+            self.param_end_spin.setValue(end)
+            self.param_log_check.setChecked(log)
+        decimals = {2: 0, 3: 1}.get(param, 4)
+        for spin in (self.param_start_spin, self.param_end_spin):
+            spin.setDecimals(decimals)
+
+    def _scan_r_pairs(self):
+        """[(row, column in r_inputs_batch, label)] for every r_ij."""
+        n = self.n_mons_spin_batch.value()
+        pairs = []
+        for i in range(n):
+            col = 0
+            for j in range(n):
+                if i == j:
+                    continue
+                label = (f"r{i + 1} (M{i + 1} → M{j + 1})" if n == 2
+                         else f"r{i + 1}{j + 1} (M{i + 1} → M{j + 1})")
+                pairs.append((i, col, label))
+                col += 1
+        return pairs
+
+    def _build_param_scan_values(self):
+        """Values of a non-feed scan, or None (with a message) if invalid."""
+        param = self.scan_param_combo.currentIndex()
+        start, end = self.param_start_spin.value(), self.param_end_spin.value()
+        steps = self.param_steps_spin.value()
+        if start >= end:
+            QMessageBox.warning(self, "Scan", "Start must be smaller than End.")
+            return None
+        if param == 3 and end > 100.0:
+            QMessageBox.warning(self, "Scan", "Conversion cannot exceed 100%.")
+            return None
+        if param == 4 and start <= 1.0:
+            QMessageBox.warning(self, "Scan", "A target dispersity must be above 1.")
+            return None
+        values = (np.geomspace(start, end, steps) if self.param_log_check.isChecked()
+                  else np.linspace(start, end, steps))
+        if param == 2:                                  # DP is an integer
+            values = np.unique(np.round(values).astype(int)).astype(float)
+        return [float(v) for v in values]
 
     def toggle_scan_mode_ui(self, index):
-        is_grid = (index == 1)
-        for widget in (self.scan_monomer_label, self.scan_monomer_combo,
-                       self.start_mr_label, self.start_mr_spin,
-                       self.end_mr_label, self.end_mr_spin,
-                       self.num_steps_label, self.num_steps_spin):
-            widget.setVisible(not is_grid)
-        self.grid_table.setVisible(is_grid)
-        if is_grid:
+        if index == 1:
             self.setup_grid_table()
+        if hasattr(self, "scan_param_combo"):
+            self._on_scan_param_changed(set_defaults=False)
 
     def setup_grid_table(self):
         n_mons = self.n_mons_spin_batch.value()
@@ -1361,6 +1658,19 @@ class CompositionalSuiteApp(QMainWindow):
 
         global_layout = QGridLayout()
 
+        # Dispersity, as in the Simulator: a target Đ (default; Ctr is solved
+        # for block 1), a chain transfer constant, or ideal exchange.
+        self.disp_mode_combo_batch = QComboBox()
+        self.disp_mode_combo_batch.addItems(list(self._BATCH_DISP_MODES))
+        self.disp_mode_combo_batch.setToolTip(
+            "Target dispersity: Ctr is solved from the target for block 1, as in the "
+            "Simulator.\nCtr: a fixed chain transfer constant.\nIdeal exchange: Ctr → ∞.")
+        self.target_pdi_spin_batch = QDoubleSpinBox()
+        self.target_pdi_spin_batch.setRange(1.001, 5.0)
+        self.target_pdi_spin_batch.setDecimals(3)
+        self.target_pdi_spin_batch.setSingleStep(0.01)
+        self.target_pdi_spin_batch.setValue(_DEFAULT_PDI_TARGET)
+
         self.ctr_spin_batch = QDoubleSpinBox()
         self.ctr_spin_batch.setRange(0.01, _MAX_CTR)
         self.ctr_spin_batch.setValue(_DEFAULT_CTR)
@@ -1374,13 +1684,21 @@ class CompositionalSuiteApp(QMainWindow):
         self.n_blocks_spin_batch.setRange(1, 10)
         self.n_blocks_spin_batch.setValue(1)
 
-        global_layout.addWidget(QLabel("Chain Transfer Const. (Ctr):"), 0, 0)
-        global_layout.addWidget(self.ctr_spin_batch, 0, 1)
-        global_layout.addWidget(QLabel("Prune DP <:"), 1, 0)
-        global_layout.addWidget(self.prune_spin_batch, 1, 1)
-        global_layout.addWidget(QLabel("Num Blocks:"), 2, 0)
-        global_layout.addWidget(self.n_blocks_spin_batch, 2, 1)
+        global_layout.addWidget(QLabel("Dispersity set by:"), 0, 0)
+        global_layout.addWidget(self.disp_mode_combo_batch, 0, 1)
+        self.target_pdi_label_batch = QLabel("Target dispersity Đ:")
+        self.ctr_label_batch = QLabel("Chain Transfer Const. (Ctr):")
+        global_layout.addWidget(self.target_pdi_label_batch, 1, 0)
+        global_layout.addWidget(self.target_pdi_spin_batch, 1, 1)
+        global_layout.addWidget(self.ctr_label_batch, 2, 0)
+        global_layout.addWidget(self.ctr_spin_batch, 2, 1)
+        global_layout.addWidget(QLabel("Prune DP <:"), 3, 0)
+        global_layout.addWidget(self.prune_spin_batch, 3, 1)
+        global_layout.addWidget(QLabel("Num Blocks:"), 4, 0)
+        global_layout.addWidget(self.n_blocks_spin_batch, 4, 1)
         layout.addLayout(global_layout)
+        self.disp_mode_combo_batch.currentIndexChanged.connect(self._update_batch_disp_mode)
+        self._update_batch_disp_mode()
 
         self.block_recipe_table = QTableWidget()
         self.block_recipe_table.setFixedHeight(120)
@@ -1402,6 +1720,26 @@ class CompositionalSuiteApp(QMainWindow):
         self.n_blocks_spin_batch.valueChanged.connect(self._update_scan_block_combo)
 
         self.batch_controls_layout.addWidget(group_box)
+
+    _BATCH_DISP_MODES = ("Target dispersity Đ", "Chain transfer constant Ctr",
+                         "Ideal exchange (Ctr → ∞)")
+
+    def _update_batch_disp_mode(self, *_):
+        """Shows the input that belongs to the chosen dispersity mode."""
+        mode = self.disp_mode_combo_batch.currentIndex()
+        for w in (self.target_pdi_label_batch, self.target_pdi_spin_batch):
+            w.setVisible(mode == 0)
+        for w in (self.ctr_label_batch, self.ctr_spin_batch):
+            w.setVisible(mode == 1)
+
+    def _batch_ctr_setting(self):
+        """(ctr for the engine params, target Đ or None) from the Batch controls."""
+        mode = self.disp_mode_combo_batch.currentIndex()
+        if mode == 0:
+            return _DEFAULT_CTR, float(self.target_pdi_spin_batch.value())
+        if mode == 2:
+            return simulation_engine.IDEAL_EXCHANGE, None
+        return float(self.ctr_spin_batch.value()), None
 
     def create_output_group_batch(self):
         group_box = QGroupBox("4. Output")
@@ -1488,6 +1826,7 @@ class CompositionalSuiteApp(QMainWindow):
             spin.setMaximumWidth(_MONOMER_SPIN_WIDTH)
             spin.setDisabled(self.ctr_ideal_check.isChecked()
                              or self.target_pdi_check.isChecked())
+            spin.valueChanged.connect(self._on_ctr_edited)
             label = QLabel(f"Ctr<sub>{i+1}</sub>:")
             # Wrap onto extra rows instead of one ever-widening row: vertical
             # growth is scrollable, horizontal growth is what crowds the plots.
@@ -1527,6 +1866,10 @@ class CompositionalSuiteApp(QMainWindow):
 
         self.scan_monomer_combo.clear()
         self.scan_monomer_combo.addItems([f"Monomer {i + 1}" for i in range(n_mons)])
+        if hasattr(self, "scan_r_combo"):
+            self.scan_r_combo.clear()
+            for i, col, label in self._scan_r_pairs():
+                self.scan_r_combo.addItem(label, (i, col))
 
         if self.scan_mode_combo.currentIndex() == 1:
             self.setup_grid_table()
@@ -1643,6 +1986,90 @@ class CompositionalSuiteApp(QMainWindow):
             st["edited"] = True
             self._update_names_label(tab)
 
+    # -- Ctr from a RAFT agent ------------------------------------------------
+
+    def _ctr_state(self) -> dict:
+        if not hasattr(self, "_ctr_src_state"):
+            self._ctr_src_state = {"sources": None, "edited": False, "filling": False}
+        return self._ctr_src_state
+
+    def _current_ctr_sources(self):
+        """{"1": "RAFT-004", ...} for Ctr values taken from the RAFT-agent table and
+        still in use (not edited by hand, not replaced by target-Đ or ideal mode)."""
+        st = self._ctr_state()
+        if (not st["sources"] or st["edited"] or self.target_pdi_check.isChecked()
+                or self.ctr_ideal_check.isChecked()):
+            return None
+        return dict(st["sources"])
+
+    def _set_ctr_provenance(self, sources):
+        st = self._ctr_state()
+        st.update(sources=dict(sources) if sources else None, edited=False)
+        self._update_ctr_source_label()
+
+    def _on_ctr_edited(self, *_):
+        st = self._ctr_state()
+        if not st["filling"] and st["sources"] and not st["edited"]:
+            st["edited"] = True
+            self._update_ctr_source_label()
+
+    def _update_ctr_source_label(self):
+        label = getattr(self, "ctr_source_label", None)
+        if label is None:
+            return
+        st = self._ctr_state()
+        if not st["sources"]:
+            label.setText("")
+            return
+        from . import raft_agents
+        parts = []
+        for slot, eid in sorted(st["sources"].items(), key=lambda kv: int(kv[0])):
+            e = raft_agents.get(eid)
+            if e is not None:
+                parts.append(f"Ctr{slot} {e.value_text()} ({e.abbr}, {e.temperature_C} °C)")
+        agents = {raft_agents.get(e).agent for e in st["sources"].values() if raft_agents.get(e)}
+        text = f"<i>{' / '.join(sorted(agents))}: {'; '.join(parts)}</i>"
+        if st["edited"]:
+            text += " <i>(edited by hand since)</i>"
+        elif self.target_pdi_check.isChecked() or self.ctr_ideal_check.isChecked():
+            text += " <i>(not used: Ctr is set by the mode above)</i>"
+        label.setText(text)
+
+    def fill_ctr_from_raft_agent(self):
+        """Opens the RAFT-agent table and writes the chosen Ctr values."""
+        from . import raft_agents
+        if not raft_agents.available():
+            QMessageBox.warning(self, "RAFT-agent table not found",
+                                "The RAFT-agent data file is missing.")
+            return
+        from .library_dialogs import RaftAgentDialog
+        n = self.n_mons_spin.value()
+        names = self._lib_state("sim")["names"]
+        dlg = RaftAgentDialog(n, monomer_names=names,
+                              current_values=[s.value() for s in self.ctr_inputs], parent=self)
+        if dlg.exec_() != QDialog.Accepted or not dlg.selection:
+            return
+        # A chosen agent means a known Ctr: leave target-Đ and ideal-exchange mode.
+        self.target_pdi_check.setChecked(False)
+        self.ctr_ideal_check.setChecked(False)
+        st = self._ctr_state()
+        st["filling"] = True
+        try:
+            for i, entry in dlg.selection.items():
+                v = entry.value
+                applied = min(max(v, self.ctr_inputs[i].minimum()), _MAX_CTR)
+                self.ctr_inputs[i].setValue(applied)
+                note = "" if applied == v else f" (published {v:g}; the input's limit is {applied:g})"
+                self.log(f"Ctr{i + 1} = {entry.value_text()}{note}: {entry.agent}, "
+                         f"{entry.monomer}, {entry.temperature_C} °C, {entry.basis}. "
+                         f"{entry.reference}; via {entry.source}.")
+        finally:
+            st["filling"] = False
+        self._set_ctr_provenance({str(i + 1): e.id for i, e in dlg.selection.items()})
+        kept = [i + 1 for i in range(n) if i not in dlg.selection]
+        if kept:
+            self.log("Ctr kept as before for monomer(s) " + ", ".join(map(str, kept)) + ".")
+
     def fill_r_from_library(self, tab: str):
         """Opens the library picker and writes the chosen values into r_ij."""
         if not reactivity_library.available():
@@ -1711,6 +2138,9 @@ class CompositionalSuiteApp(QMainWindow):
         self.polymerize_btn.setText("Polymerize First Block")
         self.polymerize_btn.setEnabled(True)
         self.pdi_display.setText("N/A")
+        self.pdi_display.setStyleSheet("")
+        self.pdi_display.setToolTip("")
+        self._target_pdi_for_block1 = None
         self.lambda_display.setText("N/A")
         self.u_display.setText("N/A")
         self.dp_display.setText("N/A")
@@ -1725,7 +2155,7 @@ class CompositionalSuiteApp(QMainWindow):
         self.setup_plot_layout()
         self.ax_consumption.set_title("Monomer Consumption")
         self.ax_composition.set_title("Normalized Monomer Occurrence")
-        self.ax_pos_density.set_title("Monomer Positional Density")
+        self.ax_pos_density.set_title(self._position_plot_title())
         self.ax_heatmap.set_title("Sequence Visualization")
         self.ax_kde_top.set_title("Binary cone of heterogeneity")
         self.sim_fig.subplots_adjust(left=0.07, right=0.94, top=0.95, bottom=0.08)
@@ -1764,11 +2194,13 @@ class CompositionalSuiteApp(QMainWindow):
             # Ctr is a property of the RAFT agent, so it is fixed for the whole
             # synthesis: only block 1 resolves it, later blocks inherit it.
             if not self.is_initialized:
+                self._target_pdi_for_block1 = None
                 if self.target_pdi_check.isChecked():
                     solved = self.find_ctr_for_target_pdi()
                     if solved is None:
                         self._restore_sim_ui()
                         return
+                    self._target_pdi_for_block1 = float(self.target_pdi_spin.value())
                     # Broadcast the solved uniform value across all monomers,
                     # then read back so ctr is always a per-monomer list.
                     self._set_ctr_widgets(solved)
@@ -1779,6 +2211,10 @@ class CompositionalSuiteApp(QMainWindow):
             mrs = [s.value() for s in self.mr_inputs]
             block_len = self.block_len_spin.value()
             conversion = self.conv_spin.value()
+            snapshots = self._parse_snapshots(conversion)
+            if snapshots is None:
+                self._restore_sim_ui()
+                return
 
             if not self.is_initialized:
                 params = {
@@ -1797,6 +2233,7 @@ class CompositionalSuiteApp(QMainWindow):
                     "monomer_names": st["names"],
                     "r_sources": (st["sources"] if st["sources"] and not st["edited"]
                                   else None),
+                    "ctr_sources": self._current_ctr_sources(),
                 }
                 if self.seed_check.isChecked():
                     params['seed'] = self.seed_spin.value()
@@ -1806,7 +2243,7 @@ class CompositionalSuiteApp(QMainWindow):
 
                 self._sim_worker = _SimWorker(
                     self.engine, mrs, block_len, conversion,
-                    is_first_block=True,
+                    is_first_block=True, snapshots=snapshots,
                 )
             else:
                 self.log(f"Polymerizing Block {self.engine.block_num + 1}...")
@@ -1818,7 +2255,7 @@ class CompositionalSuiteApp(QMainWindow):
                 self._sim_worker = _SimWorker(
                     self.engine, mrs, block_len, conversion,
                     is_first_block=False,
-                    purge_monomers=purge,
+                    purge_monomers=purge, snapshots=snapshots,
                 )
 
             self._initial_pdi_data_for_block = initial_pdi_data
@@ -1843,6 +2280,10 @@ class CompositionalSuiteApp(QMainWindow):
                 self._cs_add_simulation_run()
             except Exception as exc:                     # never block the simulator
                 self.log(f"Could not add run to the 3D Descriptor Space: {exc}")
+            try:
+                self._report_snapshots()
+            except Exception as exc:
+                self.log(f"Could not add the conversion snapshots: {exc}")
             if not self.is_initialized:
                 self.is_initialized = True
                 self.polymerize_btn.setText("Polymerize Next Block")
@@ -1850,6 +2291,7 @@ class CompositionalSuiteApp(QMainWindow):
                 # The RAFT agent is chosen once; lock it for later blocks.
                 self._set_ctr_controls_locked(True)
                 self.log("Block 1 complete.")
+                self._report_achieved_dispersity()
             else:
                 self.log(f"Block {self.engine.block_num} complete.")
 
@@ -1900,6 +2342,32 @@ class CompositionalSuiteApp(QMainWindow):
         finally:
             self._restore_sim_ui()
 
+    # Largest |achieved - target| Đ reported as agreement; beyond it the log and
+    # the Đ field flag the difference (the dispersity law is approximate for
+    # short chains at low conversion).
+    _TARGET_PDI_TOLERANCE = 0.02
+
+    def _report_achieved_dispersity(self):
+        """After block 1 in target-Đ mode: compares the simulated Đ with the target."""
+        target = getattr(self, "_target_pdi_for_block1", None)
+        self.pdi_display.setStyleSheet("")
+        self.pdi_display.setToolTip("")
+        if target is None or not self.engine or not self.engine.polymerArray:
+            return
+        achieved = analysis.calculate_pdi(
+            [p.asArray() for p in self.engine.polymerArray])["PDI"]
+        diff = achieved - target
+        self.log(f"Target Đ = {target:.3f}, simulated Đ = {achieved:.3f} "
+                 f"(difference {diff:+.3f}).")
+        if abs(diff) > self._TARGET_PDI_TOLERANCE:
+            note = (f"The simulated dispersity ({achieved:.3f}) differs from the target "
+                    f"({target:.3f}) by {diff:+.3f}. The dispersity law used to set Ctr "
+                    f"is approximate for short chains and low conversion; adjust the "
+                    f"target or Ctr if the exact value matters.")
+            self.log("NOTE: " + note)
+            self.pdi_display.setStyleSheet("QLineEdit { color: #b35c00; font-weight: bold; }")
+            self.pdi_display.setToolTip(note)
+
     def _on_sim_error(self, message: str):
         """Slot called by ``_SimWorker.error``; shows a critical dialog and restores the UI."""
         QMessageBox.critical(self, "Simulation Error", message)
@@ -1918,7 +2386,7 @@ class CompositionalSuiteApp(QMainWindow):
 
     def update_analytics_and_plots(self, conv_hist, amounts_hist):
         """
-        Recalculates PDI / eigenvalue metrics and redraws all simulator-tab plots.
+        Recalculates dispersity and descriptor metrics and redraws all simulator-tab plots.
 
         Called after each block completes.  Reads the current polymer ensemble
         from ``self.engine`` and refreshes all five plot panels.
@@ -1940,7 +2408,7 @@ class CompositionalSuiteApp(QMainWindow):
             self.ax_consumption, conv_hist, amounts_hist,
             self.engine.N_MONs, normalize=not show_absolute,
         )
-        plotting.plot_mirrored_kde(self.ax_pos_density, polymer_arrays, self.engine.N_MONs)
+        self._draw_position_plot(polymer_arrays, self.engine.N_MONs)
         plotting.plot_sequence_heatmap(self.ax_heatmap, polymer_arrays, 40, self.engine.N_MONs)
 
         occurrence_history = analysis.calculate_monomer_occurrence(
@@ -2122,8 +2590,9 @@ class CompositionalSuiteApp(QMainWindow):
             self.save_ax_as_svg(self.ax_consumption,
                                 os.path.join(directory, "1_consumption.svg"))
             self.save_kde_grid_as_svg(os.path.join(directory, "2_count_dist.svg"))
-            self.save_ax_as_svg(self.ax_pos_density,
-                                os.path.join(directory, "3_positional_density.svg"))
+            pos_name = ("3_positional_density.svg" if self.position_plot_combo.currentIndex() == 1
+                        else "3_composition_along_chain.svg")
+            self.save_ax_as_svg(self.ax_pos_density, os.path.join(directory, pos_name))
             self.save_ax_as_svg(self.ax_heatmap,
                                 os.path.join(directory, "4_sequence_viz.svg"))
             self.save_ax_as_svg(self.ax_composition,
@@ -2167,11 +2636,16 @@ class CompositionalSuiteApp(QMainWindow):
             n_mons = max(all_mons) if all_mons else 1
             files_written = []
 
-            # 1. Sequences (raw chains)
+            # 1. Sequences (raw chains), with the provenance of the analysed ensemble
             p = os.path.join(directory, "analysis_sequences.csv")
-            with open(p, 'w', newline='') as f:
-                _csv.writer(f).writerows(self.loaded_polymers)
+            meta = dict(self.loaded_metadata) if self.loaded_metadata else {
+                "format": "compositional_suite-dataset",
+                "provenance": "none recorded in the analysed file"}
+            meta.update({"analysed_file": self.loaded_filename,
+                         "exported_from": f"Compositional Suite {__version__}, Analysis tab"})
+            recipe_io.write_chains_csv(p, self.loaded_polymers, metadata=meta)
             files_written.append("analysis_sequences.csv")
+            files_written.append(os.path.basename(recipe_io.sidecar_path(p)))
 
             # 2. Composition per chain
             p = os.path.join(directory, "analysis_composition.csv")
@@ -2503,6 +2977,7 @@ class CompositionalSuiteApp(QMainWindow):
         try:
             self.loaded_polymers = analysis.load_csv_data(path)
             self.loaded_filename = os.path.basename(path)
+            self.loaded_metadata = recipe_io.read_dataset_metadata(path)
             self.loaded_file_label.setText(
                 f"Loaded: {self.loaded_filename}\n({len(self.loaded_polymers)} chains)"
             )
@@ -2513,6 +2988,7 @@ class CompositionalSuiteApp(QMainWindow):
         except Exception as e:
             self.loaded_polymers = None
             self.loaded_filename = ""
+            self.loaded_metadata = None
             self.loaded_file_label.setText("No file loaded.")
             QMessageBox.critical(self, "Error", f"Failed to load or parse CSV file:\n{e}")
             self.log(f"ERROR: Could not load {os.path.basename(path)}.")
@@ -2765,7 +3241,7 @@ class CompositionalSuiteApp(QMainWindow):
         ax3.set_ylabel('⟨SD⟩')
         ax3.set_title('Best-matching structure')
 
-        self.analysis_fig3.tight_layout()
+        _tight_layout(self.analysis_fig3)
         self.analysis_canvas3.draw()
 
     def _on_metrics_error(self, message: str):
@@ -2801,17 +3277,21 @@ class CompositionalSuiteApp(QMainWindow):
 
             # Fig 1: Positional
             self.analysis_fig1.clear()
-            gs1 = self.analysis_fig1.add_gridspec(2, 2, hspace=0.4)
+            gs1 = self.analysis_fig1.add_gridspec(2, 2, hspace=0.4,
+                                                  wspace=0.45 if n_mons >= 3 else 0.2)
             ax_p1 = self.analysis_fig1.add_subplot(gs1[0, 0])
             ax_p2 = self.analysis_fig1.add_subplot(gs1[0, 1])
             ax_p3 = self.analysis_fig1.add_subplot(gs1[1, :])
-            plotting.plot_mirrored_kde(ax_p1, self.loaded_polymers, n_mons)
+            if n_mons >= 3:      # the mirrored layout has only two sides
+                plotting.plot_positional_composition_heatmap(ax_p1, self.loaded_polymers, n_mons)
+            else:
+                plotting.plot_mirrored_kde(ax_p1, self.loaded_polymers, n_mons)
             hist_data, mon_fr = analysis.get_normalized_positional_histogram_data(
                 self.loaded_polymers, 60, True
             )
             plotting.plot_smoothed_positional_distribution(ax_p2, hist_data, mon_fr)
             plotting.plot_sequence_heatmap(ax_p3, self.loaded_polymers, 40, n_mons)
-            self.analysis_fig1.tight_layout()
+            _tight_layout(self.analysis_fig1)
             self.analysis_canvas1.draw()
 
             # Fig 2: Distributions
@@ -2870,6 +3350,16 @@ class CompositionalSuiteApp(QMainWindow):
             return False
         self.loaded_polymers = polymers
         self.loaded_filename = "Simulated_Transfer.csv"
+        try:
+            setup = self._engine_global_setup()
+            setup["prune_dp"] = prune_dp
+            self.loaded_metadata = recipe_io.build_dataset_metadata(
+                setup, [dict(b) for b in self.engine.block_history],
+                extra={"source": "Compositional Suite Simulator",
+                       "n_blocks_completed": self.engine.block_num})
+        except Exception as exc:                      # provenance must never block analysis
+            logger.warning("Could not record provenance for the transfer: %s", exc)
+            self.loaded_metadata = None
         self.loaded_file_label.setText(
             f"Loaded: Internal Transfer\n({len(polymers)} chains)"
         )
@@ -3097,6 +3587,60 @@ class CompositionalSuiteApp(QMainWindow):
         if self.tabs.currentWidget() is self.descriptor_space_tab:
             self.run_descriptor_space_analysis()
 
+    def _parse_snapshots(self, conversion):
+        """Conversions from the 'Also keep at' field; None (with a message) if invalid."""
+        text = self.snapshot_edit.text().strip()
+        if not text:
+            return []
+        try:
+            values = sorted({float(x) for x in text.replace(";", ",").split(",") if x.strip()})
+        except ValueError:
+            QMessageBox.warning(self, "Snapshots", f"'{text}' is not a list of numbers, "
+                                                   f"e.g. 50, 70, 90.")
+            return None
+        bad = [v for v in values if not 0 < v < conversion]
+        if bad:
+            QMessageBox.warning(self, "Snapshots",
+                                f"Snapshot conversions must lie between 0 and this block's "
+                                f"conversion ({conversion:g}%): {', '.join(f'{b:g}' for b in bad)}.")
+            return None
+        return values
+
+    def _report_snapshots(self):
+        """Logs and adds to the descriptor space the snapshots of the block just run."""
+        eng = self.engine
+        snaps = [sn for sn in eng.snapshots if sn["block"] == eng.block_num]
+        if not snaps:
+            return
+        prune = self.prune_spin.value()
+        if not self.cs_auto_add_check.isChecked() and (eng.block_num <= 1
+                                                        or self._sim_run_group is None):
+            self._sim_run_no += 1                       # no group was opened for this run
+            self._sim_run_group = self._cs_next_default_group()
+        base = self._cs_default_run_name()
+        for sn in snaps:
+            chains = [c for c in sn["chains"] if len(c) >= prune]
+            if not chains:
+                continue
+            d = analysis.calculate_pdi(chains)
+            k = analysis.calculate_kappa_metrics(chains)["kappa_star"]
+            u = analysis.calculate_uncertainty_coefficient(chains)
+            L = analysis.calculate_mean_run_length(chains)
+            self.log(f"Snapshot at {sn['conversion']:.1f}% conversion: DPn {d['Mn_DP']:.1f}, "
+                     f"Đ {d['PDI']:.3f}, κ* {k:+.3f}, U {u:.3f}, ⟨L⟩ {L:.2f}")
+            blocks = [dict(b) for b in eng.block_history[:sn["block"]]]
+            blocks[-1]["conversion"] = round(sn["conversion"], 3)
+            blocks[-1].pop("snapshots", None)
+            meta = recipe_io.build_dataset_metadata(
+                self._engine_global_setup(), blocks,
+                extra={"source": "Compositional Suite Simulator (conversion snapshot)",
+                       "snapshot": {"block": sn["block"], "requested": sn["requested"],
+                                    "conversion": round(sn["conversion"], 3)}})
+            self._cs_add_entry(self._sim_run_group, f"{base} at {sn['requested']:g}%", chains,
+                               {"source": "simulator", "meta": meta,
+                                "run": self._sim_run_no, "block": sn["block"]})
+        self._cs_refresh_table()
+
     def clear_descriptor_space_list(self):
         self.descriptor_space_data.clear()
         self.descriptor_space_info.clear()
@@ -3252,7 +3796,7 @@ class CompositionalSuiteApp(QMainWindow):
                 self.legend_map[legline] = group_name
                 self.legend_map[legtext] = group_name
 
-            self.descriptor_space_fig.tight_layout()
+            _tight_layout(self.descriptor_space_fig)
             self.descriptor_space_canvas.draw()
             self.log("\n3D Descriptor Space analysis complete.")
 
@@ -3280,15 +3824,23 @@ class CompositionalSuiteApp(QMainWindow):
 
     def run_batch_simulation(self):
         """
-        Runs a sweep of simulations over the configured monomer-ratio scan grid.
+        Runs a sweep over the configured monomer-ratio scan grid on a
+        background thread (``_BatchWorker``), sequentially or in parallel.
 
-        For each combination of monomer ratios, a fresh ``SimulationEngine`` is
-        created and run, the resulting ensemble is saved as a CSV in the selected
-        output directory, and summary metrics are stored in ``self.batch_results``
-        for later export.  The batch runs synchronously on the UI thread;
-        ``QApplication.processEvents()`` is called between runs to keep the
-        progress bar responsive.
+        Every scan point writes its chain CSV (with provenance) to the output
+        directory and returns a summary row (composition, DPn, Đ, κ*, U, ⟨L⟩
+        and, for two monomers, SD). When the batch ends, the rows are shown in
+        the Summary table and written to ``batch_summary.csv``. While a batch
+        runs, the Run button cancels it.
         """
+        worker = getattr(self, "_batch_worker", None)
+        if worker is not None and worker.isRunning():
+            worker.cancel()
+            self.run_batch_btn.setEnabled(False)
+            self.run_batch_btn.setText("Cancelling...")
+            self.log_batch("Cancel requested: no new scan points will start.")
+            return
+
         if not self.output_dir_path:
             QMessageBox.warning(self, "Warning",
                                 "Please select an output directory first.")
@@ -3298,29 +3850,86 @@ class CompositionalSuiteApp(QMainWindow):
         n_mons = self.n_mons_spin_batch.value()
         n_chains = self.n_chains_spin_batch.value()
         r_values = [[s.value() for s in row] for row in self.r_inputs_batch]
-        ctr = self.ctr_spin_batch.value()
+        ctr, target_pdi = self._batch_ctr_setting()
         prune_dp = self.prune_spin_batch.value()
         block_recipe = self._read_block_recipe()
         scan_block_idx = self.scan_block_combo.currentIndex()
 
-        scan_configs = self._build_batch_scan_configs(scan_mode, n_mons)
-        if scan_configs is None:
-            return  # Validation failure already shown
-
-        total_runs = len(scan_configs)
-        if total_runs == 0:
-            QMessageBox.warning(
-                self, "Warning",
-                "No valid configurations generated (check if sums > 100%).",
-            )
-            return
-
+        param = self.scan_param_combo.currentIndex()
         # Recipe blocks use the headless schema ('conversion' rather than 'conv').
         blocks = [
             {"mrs": b["mrs"], "dp": b["dp"],
              "conversion": b["conv"], "purge": b["purge"]}
             for b in block_recipe
         ]
+        if param == 0:
+            scan_configs = self._build_batch_scan_configs(scan_mode, n_mons)
+            if scan_configs is None:
+                return  # Validation failure already shown
+            if not scan_configs:
+                QMessageBox.warning(
+                    self, "Warning",
+                    "No valid configurations generated (check if sums > 100%).",
+                )
+                return
+            linear = scan_mode == 0
+            m = self.scan_monomer_combo.currentIndex()
+            points = [(list(mrs), {"parameter": "feed",
+                                   "label": f"Feed of M{m + 1} (%)" if linear else "scan point",
+                                   "value": float(mrs[m]) if linear else float(i + 1)})
+                      for i, mrs in enumerate(scan_configs)]
+        else:
+            values = self._build_param_scan_values()
+            if values is None:
+                return
+            key = self._SCAN_KEYS[param]
+            if param == 1:
+                if self.scan_r_combo.currentData() is None:
+                    return
+                label = self.scan_r_combo.currentText().split(" ")[0]
+            else:
+                label = {"dp": f"DP (block {scan_block_idx + 1})",
+                         "conversion": f"Conversion (%, block {scan_block_idx + 1})",
+                         "target_dispersity": "Target Đ", "ctr": "Ctr"}[key]
+            points = [(list(blocks[scan_block_idx]["mrs"]),
+                       {"parameter": key, "label": label, "value": v}) for v in values]
+        total_runs = len(points)
+
+        if param == 4:
+            target_pdi = 0.0                   # per point, below
+        elif param == 5:
+            target_pdi = None
+        if target_pdi is not None:
+            # Ctr follows from the target Đ of block 1; for a scan of block-1 DP or
+            # conversion (or of Đ itself) it differs from point to point.
+            unreachable, solved = [], []
+            for mrs, sc in points:
+                t_blocks = self._scan_blocks(blocks, scan_block_idx, sc)
+                t_target = sc["value"] if param == 4 else target_pdi
+                try:
+                    solved.append(headless.resolve_target_dispersity(t_target, t_blocks))
+                except ValueError as exc:
+                    unreachable.append(f"{sc['label']} = {sc['value']:g}: {exc}")
+            if unreachable:
+                QMessageBox.warning(self, "Target dispersity unreachable",
+                                    "\n".join(unreachable[:6]))
+                return
+            label, _note, plausible = simulation_engine.classify_ctr(min(solved))
+            if len(set(round(c, 6) for c in solved)) == 1:
+                ctr_note = (f"Target Đ = {target_pdi:.3f} for block 1 (DP {blocks[0]['dp']}, "
+                            f"{blocks[0]['conversion']:g}% conversion): "
+                            f"Ctr = {solved[0]:.4g} [{label}]")
+            else:
+                ctr_note = (f"Ctr solved from the target Đ for every point: "
+                            f"{min(solved):.4g} to {max(solved):.4g} (see the summary)")
+            if not plausible:
+                ctr_note += " — WARNING: beyond reported RAFT chemistry"
+        elif param == 5:
+            ctr_note = "Ctr scanned (dispersity setting not used)"
+        elif math.isfinite(ctr):
+            ctr_note = f"Ctr = {ctr:.4g}"
+        else:
+            ctr_note = "Ideal exchange (Ctr → ∞)"
         params = {"N_MONs": n_mons, "N_CHAINs": n_chains,
                   "R_values": r_values, "Ctr": ctr}
         if self.seed_check_batch.isChecked():
@@ -3329,14 +3938,27 @@ class CompositionalSuiteApp(QMainWindow):
         if not self._warn_r_matrix(r_values, self.log_batch):
             return
         lib = self._lib_state("batch")
-        tasks = [
-            {"params": params, "blocks": blocks, "scan_block_idx": scan_block_idx,
-             "scan_mrs": list(scan_mrs), "prune_dp": prune_dp,
-             "output_dir": self.output_dir_path, "index": i,
-             "monomer_names": lib["names"],
-             "r_sources": lib["sources"] if not lib["edited"] else None}
-            for i, scan_mrs in enumerate(scan_configs)
-        ]
+        r_pos = self.scan_r_combo.currentData() if param == 1 else None
+        tasks = []
+        for i, (scan_mrs, sc) in enumerate(points):
+            t_params = dict(params, R_values=[list(row) for row in r_values])
+            t_target = target_pdi
+            if param == 1:
+                t_params["R_values"][r_pos[0]][r_pos[1]] = sc["value"]
+            elif param == 4:
+                t_target = sc["value"]
+            elif param == 5:
+                t_params["Ctr"] = sc["value"]
+            tasks.append(
+                {"params": t_params, "blocks": self._scan_blocks(blocks, scan_block_idx, sc),
+                 "scan_block_idx": scan_block_idx,
+                 "scan_mrs": list(scan_mrs), "prune_dp": prune_dp,
+                 "output_dir": self.output_dir_path, "index": i,
+                 "target_pdi": t_target, "summary": True, "with_sd": n_mons == 2,
+                 "scan": sc,
+                 "monomer_names": lib["names"],
+                 "r_sources": (lib["sources"] if not lib["edited"] and param != 1
+                               else None)})
 
         use_parallel = self.parallel_check.isChecked() and total_runs > 1
         mode_str = (f"parallel, {os.cpu_count()} cores" if use_parallel
@@ -3344,75 +3966,160 @@ class CompositionalSuiteApp(QMainWindow):
 
         self.batch_log_text.clear()
         self.batch_results.clear()
-        self.batch_ax.clear()
+        self.batch_fig.clear()                      # also drops the previous colour bar
+        self.batch_ax = self.batch_fig.add_subplot(111)
         self.batch_canvas.draw()
+        self._fill_batch_summary_table([], n_mons)
+        self.batch_desc_fig.clear()
+        self.batch_desc_canvas.draw()
+        self.batch_to_cs_btn.setEnabled(False)
+        what = (f"feed of block {scan_block_idx + 1}" if param == 0
+                else points[0][1]["label"])
         self.log_batch(
             f"Starting batch simulation of {total_runs} runs ({mode_str}; "
-            f"{len(blocks)} block(s), scan target: Block {scan_block_idx + 1})..."
+            f"{len(blocks)} block(s); scanning {what})..."
         )
-        self.run_batch_btn.setEnabled(False)
+        self.log_batch(ctr_note)
         self.batch_progress_bar.setRange(0, total_runs)
         self.batch_progress_bar.setValue(0)
-        QApplication.processEvents()
 
-        results_by_index = {}
-        stuck_count = 0
-        done = 0
+        self._batch_run = {"results": {}, "stuck": 0, "failed": 0, "total": total_runs,
+                           "n_mons": n_mons, "recipe": self._gather_batch_recipe(),
+                           "output_dir": self.output_dir_path,
+                           "scan_label": points[0][1]["label"],
+                           "scan_log": param != 0 and self.param_log_check.isChecked()}
+        worker = _BatchWorker(tasks, use_parallel, parent=self)
+        worker.point_done.connect(self._on_batch_point_done)
+        worker.point_failed.connect(self._on_batch_point_failed)
+        worker.progress.connect(self._on_batch_progress)
+        worker.message.connect(self.log_batch)
+        worker.all_done.connect(self._on_batch_finished)
+        self._batch_worker = worker
+        self.run_batch_btn.setText("Cancel Batch")
+        worker.start()
 
-        def _consume(res):
-            """Record one completed scan point's result."""
-            nonlocal stuck_count
-            results_by_index[res["index"]] = {
-                "mrs": res["mrs"],
-                "conv_hist": res["conv_hist"],
-                "occurrence_hist": analysis.calculate_monomer_occurrence(
-                    res["initial_amounts"], np.array(res["amounts_hist"])
-                ),
-            }
-            stuck_count += res["statuses"].count("stuck")
+    @staticmethod
+    def _scan_blocks(blocks, scan_block_idx, scan):
+        """Copy of the block recipe with a DP or conversion scan value applied."""
+        out = [dict(b) for b in blocks]
+        if scan["parameter"] == "dp":
+            out[scan_block_idx]["dp"] = int(round(scan["value"]))
+        elif scan["parameter"] == "conversion":
+            out[scan_block_idx]["conversion"] = float(scan["value"])
+        return out
 
-        try:
-            if use_parallel:
-                with ProcessPoolExecutor() as executor:
-                    futures = {executor.submit(headless.run_batch_point, t): t["index"]
-                               for t in tasks}
-                    for fut in as_completed(futures):
-                        try:
-                            _consume(fut.result())
-                        except Exception as e:
-                            self.log_batch(f"  > ERROR in run "
-                                           f"{futures[fut] + 1}: {e}")
-                        done += 1
-                        self.batch_log_text.append(f"Completed {done}/{total_runs}")
-                        self.batch_progress_bar.setValue(done)
-                        QApplication.processEvents()
-            else:
-                for t in tasks:
-                    self.log_batch(f"Run {t['index'] + 1}/{total_runs}: "
-                                   f"scan MRs {[round(m, 2) for m in t['scan_mrs']]}")
-                    try:
-                        _consume(headless.run_batch_point(t))
-                    except Exception as e:
-                        self.log_batch(f"  > ERROR: {e}")
-                    done += 1
-                    self.batch_progress_bar.setValue(done)
-                    QApplication.processEvents()
-        except Exception as e:
-            QMessageBox.critical(self, "Batch Error", f"Batch run failed:\n{e}")
-            self.log_batch(f"ERROR: {e}")
-            self.run_batch_btn.setEnabled(True)
-            return
+    def _on_batch_point_done(self, res):
+        """Records one finished scan point (UI thread)."""
+        run = self._batch_run
+        run["results"][res["index"]] = res
+        run["stuck"] += res["statuses"].count("stuck")
 
-        # Re-assemble results in scan order regardless of completion order.
-        self.batch_results = [results_by_index[i] for i in sorted(results_by_index)]
+    def _on_batch_point_failed(self, idx, msg):
+        self._batch_run["failed"] += 1
+        self.log_batch(f"  > ERROR in run {idx + 1}: {msg}")
 
-        summary = "\n--- Batch Simulation Complete ---"
-        if stuck_count:
-            summary += f"\n{stuck_count} block run(s) terminated early (stuck)."
-        self.log_batch(summary)
+    def _on_batch_progress(self, done, total):
+        self.batch_progress_bar.setValue(done)
+        if self.parallel_check.isChecked():
+            self.batch_log_text.append(f"Completed {done}/{total}")
+
+    def _on_batch_finished(self, cancelled):
+        """Assembles the results in scan order, writes the summary and plots."""
+        run = self._batch_run
+        self._batch_worker = None
+        self.run_batch_btn.setText("Run Batch Simulation")
         self.run_batch_btn.setEnabled(True)
+        ordered = [run["results"][i] for i in sorted(run["results"])]
+        self.batch_results = [
+            {"mrs": r["mrs"], "conv_hist": r["conv_hist"],
+             "occurrence_hist": analysis.calculate_monomer_occurrence(
+                 r["initial_amounts"], np.array(r["amounts_hist"])),
+             "amounts_hist": r["amounts_hist"],
+             "summary": r.get("summary"), "ctr": r.get("ctr"), "index": r["index"],
+             "scan": r.get("scan"), "csv_path": r.get("csv_path")}
+            for r in ordered
+        ]
+        self._fill_batch_summary_table(ordered, run["n_mons"])
+        written = None
+        if ordered:
+            try:
+                written = os.path.join(run["output_dir"], "batch_summary.csv")
+                meta = {"format": "compositional_suite-batch-summary",
+                        "engine_version": recipe_io.ENGINE_VERSION,
+                        "program": f"Compositional Suite {__version__}",
+                        "cancelled": bool(cancelled),
+                        "points_completed": len(ordered), "points_planned": run["total"],
+                        "recipe": run["recipe"]}
+                headless.write_batch_summary(written, ordered, run["n_mons"], metadata=meta)
+            except Exception as exc:
+                self.log_batch(f"ERROR writing batch_summary.csv: {exc}")
+                written = None
+
+        if cancelled:
+            summary = (f"\n--- Batch cancelled: {len(ordered)} of {run['total']} "
+                       f"points completed ---")
+        elif run["failed"]:
+            summary = (f"\n--- Batch finished with errors: {run['failed']} of "
+                       f"{run['total']} points failed (see above) ---")
+        else:
+            summary = "\n--- Batch Simulation Complete ---"
+        if run["stuck"]:
+            summary += f"\n{run['stuck']} block run(s) terminated early (stuck)."
+        if written:
+            summary += f"\nSummary: {os.path.basename(written)} (one row per scan point)"
+        self.log_batch(summary)
         self.plot_batch_results()
-        QMessageBox.information(self, "Success", "Batch simulation has finished.")
+        self.plot_batch_descriptors()
+        self.batch_to_cs_btn.setEnabled(any(r.get("csv_path") for r in ordered))
+        if ordered:
+            self.batch_result_tabs.setCurrentWidget(self.batch_summary_table)
+        if cancelled:
+            QMessageBox.information(self, "Batch cancelled",
+                                    f"{len(ordered)} of {run['total']} scan points completed.")
+        elif run["failed"]:
+            QMessageBox.warning(self, "Batch finished with errors",
+                                f"{run['failed']} of {run['total']} scan points failed; "
+                                f"see the batch log.")
+        else:
+            QMessageBox.information(self, "Success", "Batch simulation has finished.")
+
+    _SUMMARY_COLUMNS = (("DPn", "DPn", "{:.1f}"), ("dispersity", "Đ", "{:.3f}"),
+                        ("kappa_star", "κ*", "{:+.3f}"), ("U", "U", "{:.3f}"),
+                        ("mean_run_length", "⟨L⟩", "{:.2f}"))
+
+    def _fill_batch_summary_table(self, results, n_mons):
+        """One row per scan point: feed, composition, DPn, Đ, descriptors, SD."""
+        t = self.batch_summary_table
+        has_sd = any("SD_mean" in (r.get("summary") or {}) for r in results)
+        scan = next((r["scan"] for r in results if r.get("scan")), None)
+        scan_col = scan if scan and scan.get("parameter") != "feed" else None
+        headers = (["Point"] + ([scan_col["label"]] if scan_col else [])
+                   + [f"Feed M{i + 1}" for i in range(n_mons)]
+                   + [f"F M{i + 1}" for i in range(n_mons)]
+                   + [h for _k, h, _f in self._SUMMARY_COLUMNS]
+                   + (["Best SD target", "⟨SD⟩", "Excellent", "Poor"] if has_sd else []))
+        t.clear()
+        t.setColumnCount(len(headers))
+        t.setHorizontalHeaderLabels(headers)
+        t.setRowCount(len(results))
+        for row, r in enumerate(results):
+            summ = r.get("summary") or {}
+            cells = [str(r["index"] + 1)]
+            if scan_col:
+                cells.append(f"{(r.get('scan') or {}).get('value', float('nan')):.4g}")
+            cells += [f"{m:g}" for m in r["mrs"]]
+            cells += [f"{summ[f'F_M{i + 1}']:.3f}" if f"F_M{i + 1}" in summ else ""
+                      for i in range(n_mons)]
+            cells += [fmt.format(summ[k]) if k in summ else "" for k, _h, fmt in self._SUMMARY_COLUMNS]
+            if has_sd:
+                if "SD_mean" in summ:
+                    cells += [summ["SD_best_target"], f"{summ['SD_mean']:.3f}",
+                              f"{summ['SD_frac_excellent']:.0%}", f"{summ['SD_frac_poor']:.0%}"]
+                else:
+                    cells += [summ.get("SD_note", ""), "", "", ""]
+            for col, text in enumerate(cells):
+                t.setItem(row, col, QTableWidgetItem(text))
+        t.resizeColumnsToContents()
 
     def _build_batch_scan_configs(self, scan_mode: int, n_mons: int):
         """Returns a list of MR configs, or None on validation failure."""
@@ -3465,51 +4172,46 @@ class CompositionalSuiteApp(QMainWindow):
             return configs
 
     def plot_batch_results(self):
-        self.batch_ax.clear()
+        """
+        Instantaneous incorporation against conversion for every scan point:
+        the fraction of each monomer among the units added in 2 % conversion
+        windows (solid M1, dashed M2, ...), coloured by scan point.
+        """
+        self.batch_fig.clear()
+        self.batch_ax = self.batch_fig.add_subplot(111)
         if not self.batch_results:
             self.batch_ax.text(0.5, 0.5, 'No batch data.', ha='center', va='center')
             self.batch_canvas.draw()
             return
 
         try:
+            from matplotlib.colors import BoundaryNorm, LinearSegmentedColormap
+            from matplotlib.cm import ScalarMappable
             num_runs = len(self.batch_results)
             num_mons = self.n_mons_spin_batch.value()
-            colors = plt.get_cmap('viridis', min(num_runs, 256))
+            cmap = LinearSegmentedColormap.from_list(
+                "gnuplot_trunc", plt.cm.gnuplot(np.linspace(0.10, 0.85, 256)))
+            norm = BoundaryNorm(np.arange(num_runs + 1) - 0.5, cmap.N)
             linestyles = ['-', '--', ':', '-.']
 
             for i, result in enumerate(self.batch_results):
-                conv_hist = np.array(result['conv_hist'])
-                occurrence_hist = np.nan_to_num(result['occurrence_hist'], nan=0.0)
-                if len(conv_hist) < 2 or occurrence_hist.size == 0:
+                if result.get("amounts_hist") is not None:
+                    x, occ = analysis.binned_incorporation(
+                        result['conv_hist'], result['amounts_hist'])
+                else:                                     # older result dicts
+                    x, occ = analysis.align_occurrence(
+                        result['conv_hist'], result['occurrence_hist'])
+                if len(x) < 2:
                     continue
-                x_common = np.linspace(0, 100, 50)
-                for j in range(num_mons):
-                    sort_idx = np.argsort(conv_hist)
-                    sorted_conv = conv_hist[sort_idx]
-                    sorted_occ = occurrence_hist[sort_idx, j]
-                    _, unique_indices = np.unique(sorted_conv, return_index=True)
-                    if len(unique_indices) < 2:
-                        continue
-                    f_interp = interp1d(
-                        sorted_conv[unique_indices],
-                        sorted_occ[unique_indices],
-                        kind='linear', bounds_error=False,
-                        fill_value=(sorted_occ[0], sorted_occ[-1]),
-                    )
-                    self.batch_ax.plot(
-                        x_common, f_interp(x_common),
-                        color=colors(i % 256),
-                        linestyle=linestyles[j % len(linestyles)],
-                        alpha=0.7,
-                    )
+                for j in range(min(num_mons, occ.shape[1])):
+                    self.batch_ax.plot(x, occ[:, j], color=cmap(norm(i)),
+                                       linestyle=linestyles[j % len(linestyles)], lw=1.6)
 
-            self.batch_ax.set_title(
-                "Batch Simulation: Normalised Monomer Occurrence (Interpolated)"
-            )
+            self.batch_ax.set_title("Instantaneous incorporation (2% conversion windows)")
             self.batch_ax.set_xlabel("Conversion (%)")
-            self.batch_ax.set_ylabel("Normalised Monomer Occurrence")
+            self.batch_ax.set_ylabel("Fraction of added units")
             self.batch_ax.set_xlim(0, 100)
-            self.batch_ax.set_ylim(0, 1.05)
+            self.batch_ax.set_ylim(-0.02, 1.02)
             custom_lines = [
                 Line2D([0], [0], color='black', linestyle=linestyles[k % len(linestyles)])
                 for k in range(num_mons)
@@ -3517,8 +4219,21 @@ class CompositionalSuiteApp(QMainWindow):
             self.batch_ax.legend(
                 custom_lines, [f'Monomer {k + 1}' for k in range(num_mons)], loc='best'
             )
+            sm = ScalarMappable(norm=norm, cmap=cmap)
+            cbar = self.batch_fig.colorbar(sm, ax=self.batch_ax, pad=0.02)
+            step = max(1, num_runs // 12)
+            ticks = list(range(0, num_runs, step))
+            cbar.set_ticks(ticks)
+            scan = self.batch_results[0].get("scan") or {}
+            if scan and scan.get("label") != "scan point":
+                cbar.set_ticklabels([f"{(self.batch_results[k].get('scan') or {}).get('value', k + 1):.3g}"
+                                     for k in ticks])
+                cbar.set_label(scan["label"])
+            else:
+                cbar.set_ticklabels([str(k + 1) for k in ticks])
+                cbar.set_label("Scan point (see Summary)")
             self.batch_ax.grid(True)
-            self.batch_fig.tight_layout()
+            _tight_layout(self.batch_fig)
             self.batch_canvas.draw()
 
         except Exception as e:
@@ -3530,7 +4245,110 @@ class CompositionalSuiteApp(QMainWindow):
             self.batch_canvas.draw()
             logger.error("plot_batch_results failed: %s", e, exc_info=True)
 
+    def _batch_scan_axis(self):
+        """(x values, axis label, log scale?) for the finished batch."""
+        res = self.batch_results
+        scan = (res[0].get("scan") if res else None) or {}
+        if scan and scan.get("label") != "scan point":
+            x = [float((r.get("scan") or {}).get("value", i + 1)) for i, r in enumerate(res)]
+            label = scan["label"]
+        else:
+            x = [float(i + 1) for i in range(len(res))]
+            label = "Scan point"
+        log = bool(getattr(self, "_batch_run", {}).get("scan_log"))
+        return np.asarray(x), label, log
+
+    def plot_batch_descriptors(self):
+        """κ*, U and ⟨L⟩ against the scanned quantity, and the path in (κ*, U)."""
+        fig = self.batch_desc_fig
+        fig.clear()
+        rows = [(r, r.get("summary") or {}) for r in self.batch_results]
+        rows = [(r, s) for r, s in rows if "kappa_star" in s]
+        if not rows:
+            self.batch_desc_canvas.draw()
+            return
+        try:
+            from matplotlib.colors import LinearSegmentedColormap
+            x_all, xlabel, xlog = self._batch_scan_axis()
+            keep = [i for i, r in enumerate(self.batch_results) if "kappa_star" in (r.get("summary") or {})]
+            x = x_all[keep]
+            k = np.array([s["kappa_star"] for _r, s in rows])
+            u = np.array([s["U"] for _r, s in rows])
+            L = np.array([s["mean_run_length"] for _r, s in rows])
+            cmap = LinearSegmentedColormap.from_list(
+                "gnuplot_trunc", plt.cm.gnuplot(np.linspace(0.10, 0.85, 256)))
+            colours = cmap(np.linspace(0, 1, len(x)))
+            axes = fig.subplots(2, 2)
+            for ax, y, name in ((axes[0, 0], k, "κ*"), (axes[0, 1], u, "U"),
+                                (axes[1, 0], L, "⟨L⟩")):
+                ax.plot(x, y, color="0.6", lw=1, zorder=1)
+                ax.scatter(x, y, c=colours, s=36, edgecolor="black", lw=0.5, zorder=2)
+                ax.set_xlabel(xlabel)
+                ax.set_ylabel(name)
+                if xlog:
+                    ax.set_xscale("log")
+                ax.grid(True, alpha=0.3)
+            axes[0, 0].set_ylim(-1.05, 1.05)
+            axes[0, 1].set_ylim(-0.02, 1.02)
+            ax = axes[1, 1]
+            ax.plot(k, u, color="0.6", lw=1, zorder=1)
+            ax.scatter(k, u, c=colours, s=36, edgecolor="black", lw=0.5, zorder=2)
+            for idx in (0, len(k) - 1):
+                ax.annotate(f"{x[idx]:.3g}", (k[idx], u[idx]), textcoords="offset points",
+                            xytext=(6, 4), fontsize=8)
+            ax.set_xlim(-1.05, 1.05)
+            ax.set_ylim(-0.02, 1.02)
+            ax.set_xlabel("κ*")
+            ax.set_ylabel("U")
+            ax.grid(True, alpha=0.3)
+            _tight_layout(fig)
+        except Exception as e:
+            fig.clear()
+            fig.text(0.5, 0.5, f"Error plotting descriptors:\n{e}", ha="center", color="red")
+            logger.error("plot_batch_descriptors failed: %s", e, exc_info=True)
+        self.batch_desc_canvas.draw()
+
+    def add_batch_to_descriptor_space(self):
+        """Loads every scan point's chain file into the 3D Descriptor Space as one group."""
+        usable = [i for i, r in enumerate(self.batch_results)
+                  if r.get("csv_path") and os.path.isfile(r["csv_path"])]
+        if not usable:
+            QMessageBox.warning(self, "No data", "No chain files from the last batch were found.")
+            return
+        x, xlabel, _log = self._batch_scan_axis()
+        group = self._cs_next_default_group()
+        added = 0
+        for i in usable:
+            r = self.batch_results[i]
+            polymers = analysis.load_csv_data(r["csv_path"])
+            name = (f"{xlabel} = {x[i]:.4g}" if xlabel != "Scan point"
+                    else f"point {i + 1}: feed {'/'.join(f'{m:g}' for m in r['mrs'])}")
+            self._cs_add_entry(group, name, polymers,
+                               {"source": "batch", "path": r["csv_path"],
+                                "meta": recipe_io.read_dataset_metadata(r["csv_path"])})
+            added += 1
+        self._cs_refresh_table()
+        self.log_batch(f"Added {added} scan point(s) to the 3D Descriptor Space as {group}.")
+        if self.tabs.currentWidget() is self.descriptor_space_tab:
+            self.run_descriptor_space_analysis()
+        QMessageBox.information(self, "3D Descriptor Space",
+                                f"{added} ensembles added as {group}; they are placed when "
+                                f"you open the 3D Descriptor Space tab.")
+
+    def _batch_point_label(self, i, result):
+        """'r1 = 0.1', 'Feed of M1 (%) = 30' or 'point 3' for scan point i."""
+        scan = result.get("scan") or {}
+        if scan and scan.get("label") != "scan point":
+            return f"{scan['label']} = {float(scan['value']):.4g}"
+        return f"point {i + 1}"
+
     def export_batch_plot_data(self):
+        """
+        Excel workbook of the last batch, one row per scan point and window:
+        'Incorporation' (2 % conversion windows, as plotted), 'Occurrence per
+        step' (raw), and 'Summary' (as batch_summary.csv). Every row names its
+        scan point, the scanned value and the feed.
+        """
         if not self.batch_results:
             QMessageBox.warning(self, "No Data", "No batch data to export.")
             return
@@ -3540,24 +4358,37 @@ class CompositionalSuiteApp(QMainWindow):
         if not path:
             return
         try:
-            all_dfs = []
-            column_labels = []
-            for result in self.batch_results:
-                mrs_label = "_".join(map(str, result['mrs']))
-                conv_hist = result['conv_hist']
-                occurrence_hist = result['occurrence_hist']
-                if len(conv_hist) == 0:
-                    continue
-                data = {'Conversion (%)': conv_hist}
-                for i in range(occurrence_hist.shape[1]):
-                    data[f'Monomer {i + 1} Occurrence'] = occurrence_hist[:, i]
-                all_dfs.append(pd.DataFrame(data).set_index('Conversion (%)'))
-                column_labels.append(f"MRs_{mrs_label}")
-            if not all_dfs:
+            n_mons = len(self.batch_results[0]["mrs"])
+            windows, steps, summary = [], [], []
+            for i, result in enumerate(self.batch_results):
+                scan = result.get("scan") or {}
+                ident = {"scan_point": i + 1, "label": self._batch_point_label(i, result)}
+                if scan and scan.get("parameter") != "feed":
+                    ident["scan_parameter"] = scan.get("label")
+                    ident["scan_value"] = float(scan["value"])
+                ident.update({f"feed_M{k + 1}": float(m) for k, m in enumerate(result["mrs"])})
+                if result.get("amounts_hist") is not None:
+                    x, F = analysis.binned_incorporation(result["conv_hist"], result["amounts_hist"])
+                    for xc, row in zip(x, F):
+                        windows.append({**ident, "conversion_window_centre_pct": float(xc),
+                                        **{f"F_M{k + 1}": float(v) for k, v in enumerate(row)}})
+                conv, occ = analysis.align_occurrence(result["conv_hist"], result["occurrence_hist"])
+                if occ.ndim == 2:
+                    for xc, row in zip(conv, occ):
+                        steps.append({**ident, "conversion_pct": float(xc),
+                                      **{f"occurrence_M{k + 1}": float(v) for k, v in enumerate(row)}})
+                summary.append({**ident, **(result.get("summary") or {})})
+            if not windows and not steps:
                 QMessageBox.warning(self, "No Data", "No plottable data in batch.")
                 return
-            pd.concat(all_dfs, axis=1, keys=column_labels).to_excel(path)
-            self.log_batch(f"Exported plot data to {os.path.basename(path)}")
+            with pd.ExcelWriter(path) as xw:
+                if windows:
+                    pd.DataFrame(windows).to_excel(xw, sheet_name="Incorporation", index=False)
+                if steps:
+                    pd.DataFrame(steps).to_excel(xw, sheet_name="Occurrence per step", index=False)
+                pd.DataFrame(summary).to_excel(xw, sheet_name="Summary", index=False)
+            self.log_batch(f"Exported plot data to {os.path.basename(path)} "
+                           f"({len(self.batch_results)} scan points, {n_mons} monomers)")
             QMessageBox.information(self, "Success", f"Plot data exported to {path}")
         except Exception as e:
             QMessageBox.critical(self, "Export Error",
@@ -3583,7 +4414,7 @@ class CompositionalSuiteApp(QMainWindow):
         # The monomer set, chain count, reactivity ratios and seed are equally
         # fixed once chains exist: the engine ignores later edits, so the
         # widgets must not suggest otherwise (and exports must not read them).
-        for w in (self.ctr_group_box, self.ctr_ideal_check,
+        for w in (self.ctr_group_box, self.ctr_ideal_check, self.ctr_raft_btn,
                   self.target_pdi_check, self.target_pdi_spin,
                   self.n_mons_spin, self.n_chains_spin, self.seed_check,
                   self.seed_spin, self.rr_group_box):
@@ -3648,6 +4479,8 @@ class CompositionalSuiteApp(QMainWindow):
             "ctr": recipe_io.ctr_to_json(self._current_ctr()),
             "seed": self.seed_spin.value() if self.seed_check.isChecked() else None,
             "prune_dp": self.prune_spin.value(),
+            **({"ctr_sources": self._current_ctr_sources()}
+               if self._current_ctr_sources() else {}),
         }, st["names"], st["sources"] if not st["edited"] else None)
 
     def _engine_global_setup(self) -> dict:
@@ -3661,6 +4494,7 @@ class CompositionalSuiteApp(QMainWindow):
             "ctr": recipe_io.ctr_to_json(list(eng.Ctr)),
             "seed": eng.seed,
             "prune_dp": self.prune_spin.value(),
+            **({"ctr_sources": run["ctr_sources"]} if run.get("ctr_sources") else {}),
         }, run.get("monomer_names"), run.get("r_sources"))
 
     def _gather_simulator_recipe(self) -> dict:
@@ -3678,13 +4512,22 @@ class CompositionalSuiteApp(QMainWindow):
             "conversion": self.conv_spin.value(),
             "purge": not self.retain_monomers_checkbox.isChecked(),
         }
+        try:
+            snaps = sorted({float(x) for x in self.snapshot_edit.text().replace(";", ",").split(",")
+                            if x.strip()})
+        except ValueError:
+            snaps = []
+        snaps = [x for x in snaps if 0 < x < block["conversion"]]
+        if snaps:
+            block["snapshots"] = snaps
         if self.is_initialized and self.engine and self.engine.block_history:
             blocks = [{k: v for k, v in b.items() if k != "status"}
                       for b in self.engine.block_history]
             ui = {"tab": "simulator", "next_block": block,
                   "retain_monomers": self.retain_monomers_checkbox.isChecked(),
                   "show_absolute_consumption":
-                      self.show_absolute_consumption_check.isChecked()}
+                      self.show_absolute_consumption_check.isChecked(),
+                  "position_plot": self.position_plot_combo.currentText()}
             return recipe_io.build_recipe(self._engine_global_setup(), blocks, ui)
         ui = {
             "tab": "simulator",
@@ -3694,6 +4537,7 @@ class CompositionalSuiteApp(QMainWindow):
             },
             "retain_monomers": self.retain_monomers_checkbox.isChecked(),
             "show_absolute_consumption": self.show_absolute_consumption_check.isChecked(),
+            "position_plot": self.position_plot_combo.currentText(),
         }
         return recipe_io.build_recipe(self._simulator_global_setup(), [block], ui)
 
@@ -3719,6 +4563,7 @@ class CompositionalSuiteApp(QMainWindow):
         if seed is not None:
             self.seed_spin.setValue(int(seed))
         self._set_library_provenance("sim", g.get("monomer_names"), g.get("r_sources"))
+        self._set_ctr_provenance(g.get("ctr_sources"))
         for note in recipe.get("_migration_notes", []):
             self.log(f"NOTE: {note}")
 
@@ -3728,6 +4573,7 @@ class CompositionalSuiteApp(QMainWindow):
             spin.setValue(float(val))
         self.block_len_spin.setValue(int(first["dp"]))
         self.conv_spin.setValue(float(first["conversion"]))
+        self.snapshot_edit.setText(", ".join(f"{x:g}" for x in first.get("snapshots", [])))
 
         ui = recipe.get("ui", {})
         tpdi = ui.get("target_pdi", {})
@@ -3738,6 +4584,8 @@ class CompositionalSuiteApp(QMainWindow):
         self.show_absolute_consumption_check.setChecked(
             bool(ui.get("show_absolute_consumption", False))
         )
+        if ui.get("position_plot") in self._POSITION_PLOTS:
+            self.position_plot_combo.setCurrentText(ui["position_plot"])
         if len(blocks) > 1:
             self.log(f"Note: recipe defines {len(blocks)} blocks; the Simulator "
                      "loaded the first as the next-block setup. Use the Batch tab "
@@ -3791,11 +4639,23 @@ class CompositionalSuiteApp(QMainWindow):
             "n_monomers": self.n_mons_spin_batch.value(),
             "n_chains": self.n_chains_spin_batch.value(),
             "r_values": [[s.value() for s in row] for row in self.r_inputs_batch],
-            "ctr": recipe_io.ctr_to_json(self.ctr_spin_batch.value()),
+            "ctr": recipe_io.ctr_to_json(self._batch_recipe_ctr()),
             "seed": (self.seed_spin_batch.value()
                      if self.seed_check_batch.isChecked() else None),
             "prune_dp": self.prune_spin_batch.value(),
         }, st["names"], st["sources"] if not st["edited"] else None)
+
+    def _batch_recipe_ctr(self):
+        """Ctr to store in a batch recipe: the solved value in target-Đ mode, so
+        the command line reproduces block 1 without the GUI's solver."""
+        ctr, target = self._batch_ctr_setting()
+        if target is None:
+            return ctr
+        blocks = [{"dp": b["dp"], "conversion": b["conv"]} for b in self._read_block_recipe()]
+        try:
+            return headless.resolve_target_dispersity(target, blocks)
+        except (ValueError, IndexError):
+            return _DEFAULT_CTR
 
     def _gather_batch_recipe(self) -> dict:
         """Snapshots the Batch tab's setup, block recipe, and scan config."""
@@ -3811,8 +4671,16 @@ class CompositionalSuiteApp(QMainWindow):
             "start_mr": self.start_mr_spin.value(),
             "end_mr": self.end_mr_spin.value(),
             "num_steps": self.num_steps_spin.value(),
+            "parameter": self._SCAN_KEYS[self.scan_param_combo.currentIndex()],
+            "r_index": self.scan_r_combo.currentIndex(),
+            "start": self.param_start_spin.value(),
+            "end": self.param_end_spin.value(),
+            "steps": self.param_steps_spin.value(),
+            "log": self.param_log_check.isChecked(),
         }
-        ui = {"tab": "batch", "scan": scan}
+        mode = ("target", "ctr", "ideal")[self.disp_mode_combo_batch.currentIndex()]
+        ui = {"tab": "batch", "scan": scan,
+              "dispersity": {"mode": mode, "target": self.target_pdi_spin_batch.value()}}
         return recipe_io.build_recipe(self._batch_global_setup(), blocks, ui)
 
     def _apply_batch_recipe(self, recipe: dict):
@@ -3845,10 +4713,19 @@ class CompositionalSuiteApp(QMainWindow):
                 f"applied. Use the Simulator tab to keep the vector."
             )
             batch_ctr = collapsed
-        # The batch tab has no ideal-exchange toggle; clamp inf to the ceiling.
-        self.ctr_spin_batch.setValue(
-            _MAX_CTR if not math.isfinite(batch_ctr) else batch_ctr
-        )
+        # Dispersity mode: as saved by 1.1+, else inferred (older recipes stored
+        # only a Ctr; "ideal" means ideal exchange).
+        disp = dict(recipe.get("ui", {}).get("dispersity", {}))
+        sim_target = recipe.get("ui", {}).get("target_pdi", {})       # a Simulator recipe
+        if not disp and sim_target.get("enabled"):
+            disp = {"mode": "target", "target": sim_target.get("value", _DEFAULT_PDI_TARGET)}
+        mode = disp.get("mode") or ("ideal" if not math.isfinite(batch_ctr) else "ctr")
+        if math.isfinite(batch_ctr):
+            self.ctr_spin_batch.setValue(batch_ctr)
+        if "target" in disp:
+            self.target_pdi_spin_batch.setValue(float(disp["target"]))
+        self.disp_mode_combo_batch.setCurrentIndex(
+            {"target": 0, "ctr": 1, "ideal": 2}.get(mode, 1))
         self.prune_spin_batch.setValue(int(g.get("prune_dp", 0)))
         seed = g.get("seed")
         self.seed_check_batch.setChecked(seed is not None)
@@ -3886,6 +4763,16 @@ class CompositionalSuiteApp(QMainWindow):
             self.start_mr_spin.setValue(float(scan.get("start_mr", 10.0)))
             self.end_mr_spin.setValue(float(scan.get("end_mr", 50.0)))
             self.num_steps_spin.setValue(int(scan.get("num_steps", 5)))
+            key = scan.get("parameter", "feed")                 # 1.0 recipes: feed scans
+            idx = self._SCAN_KEYS.index(key) if key in self._SCAN_KEYS else 0
+            self.scan_param_combo.setCurrentIndex(idx)          # sets the defaults ...
+            if idx:                                             # ... then the saved values
+                if 0 <= int(scan.get("r_index", 0)) < self.scan_r_combo.count():
+                    self.scan_r_combo.setCurrentIndex(int(scan.get("r_index", 0)))
+                self.param_start_spin.setValue(float(scan.get("start", self.param_start_spin.value())))
+                self.param_end_spin.setValue(float(scan.get("end", self.param_end_spin.value())))
+                self.param_steps_spin.setValue(int(scan.get("steps", self.param_steps_spin.value())))
+                self.param_log_check.setChecked(bool(scan.get("log", False)))
 
     def save_batch_recipe(self):
         recipe = self._gather_batch_recipe()
