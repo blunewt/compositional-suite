@@ -4,6 +4,8 @@
 
 # Compositional Suite
 
+[![DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.25087937.svg)](https://doi.org/10.5281/zenodo.25087937)
+
 Stochastic copolymerisation simulation, sequence analysis, and structural-deviation
 (SD) metrics — as a desktop application and a headless command-line tool.
 
@@ -264,6 +266,10 @@ the repository page, from [`CITATION.cff`](CITATION.cff)) gives the reference in
 APA and BibTeX format; *Help → How to Cite* in the program gives the same.
 
 Each release is archived on [Zenodo](https://zenodo.org), which gives it a DOI.
+The DOI [10.5281/zenodo.25087937](https://doi.org/10.5281/zenodo.25087937)
+covers all versions and always leads to the newest one; the Zenodo record lists
+the DOI of each individual version (1.1.0:
+[10.5281/zenodo.25087938](https://doi.org/10.5281/zenodo.25087938)).
 
 ---
 

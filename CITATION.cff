@@ -12,7 +12,9 @@ authors:
 version: 1.1.0   # must match the release tag
 license: MIT
 repository-code: "https://github.com/blunewt/compositional-suite"
-# doi: 10.5281/zenodo.XXXXXXX   # added after Zenodo archives the release: the concept (all-versions) DOI
+# Concept DOI: covers all versions and always resolves to the newest release.
+# Each release also has its own DOI, listed on the Zenodo record.
+doi: 10.5281/zenodo.25087937
 abstract: >-
   Compositional Suite simulates controlled (RAFT-type) radical copolymerization
   chain by chain with a kinetic Monte Carlo model and analyses the resulting
