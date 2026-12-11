@@ -78,6 +78,10 @@ Packaging
   tables deliberately instead of warning about them.
 - LICENSE names version 1.1.0 in the DTU notice; a test keeps LICENSE and
   README in step with `__version__`.
+- The Windows and macOS builds bundle the shared Cython helpers of pandas and
+  scipy (`_cyutility`), without which a local build crashed at start-up, and
+  the Windows build now runs a recipe through the finished `.exe` before it is
+  attached to a release (the macOS build already did).
 
 Documentation
 - Citing: the README and *Help → How to Cite* ask users to cite the software

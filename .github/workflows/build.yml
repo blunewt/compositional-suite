@@ -100,8 +100,12 @@ jobs:
         run: pip install ".[all,build]"
 
       # --collect-submodules recurses into compositional_suite.sd_metrics;
-      # --collect-data bundles compositional_suite/data/reactivity_ratios.csv, which the
-      # library features need at runtime.
+      # --collect-data bundles compositional_suite/data (reactivity-ratio library,
+      # RAFT-agent Ctr values, icon), which the program reads at runtime.
+      # pandas and scipy import their shared Cython helpers (_cyutility) only from
+      # compiled code, which PyInstaller cannot see; a build without the two
+      # --hidden-import lines crashed at start-up with
+      # "No module named 'pandas._libs._cyutility'".
       - name: Version information (file properties, DTU copyright)
         run: python packaging/make_version_info.py packaging/version_info.txt
 
@@ -116,12 +120,37 @@ jobs:
           --version-file packaging/version_info.txt
           --collect-submodules compositional_suite
           --collect-data compositional_suite
+          --hidden-import pandas._libs._cyutility
+          --hidden-import scipy._cyutility
           packaging/launcher.py
 
       - name: Executable was produced
         run: |
           if (-not (Test-Path dist\CompositionalSuite.exe)) { throw "CompositionalSuite.exe not found" }
           Get-Item dist\CompositionalSuite.exe | Select-Object Name, Length
+
+      # The executable is run on a Windows machine in GitHub's cloud. A start-up
+      # error writes crash.log and opens a message box that would wait for a click
+      # forever, so the step watches for crash.log and stops the program then.
+      - name: Smoke test - run a recipe through the built executable
+        shell: pwsh
+        run: |
+          $log = Join-Path $env:LOCALAPPDATA "CompositionalSuite\crash.log"
+          Remove-Item $log -ErrorAction SilentlyContinue
+          $exe = (Resolve-Path dist\CompositionalSuite.exe).Path
+          $p = Start-Process -FilePath $exe -PassThru -WorkingDirectory (Get-Location).Path `
+               -ArgumentList "--config", "examples/recipes/diblock_styrene_mma_library.json", "--out", "smoke-out", "--quiet"
+          $null = $p.Handle                       # keeps the exit code readable after exit
+          $deadline = (Get-Date).AddMinutes(15)
+          while (-not $p.HasExited) {
+            if (Test-Path $log) { Stop-Process -Id $p.Id -Force; Get-Content $log; throw "The executable could not start (crash.log above)." }
+            if ((Get-Date) -gt $deadline) { Stop-Process -Id $p.Id -Force; throw "The executable did not finish within 15 minutes." }
+            Start-Sleep -Seconds 5
+          }
+          if (Test-Path $log) { Get-Content $log; throw "The executable reported an error (crash.log above)." }
+          if ($p.ExitCode -ne 0) { throw "The executable exited with code $($p.ExitCode)." }
+          if (-not (Test-Path smoke-out\chains.csv) -or (Get-Item smoke-out\chains.csv).Length -eq 0) { throw "No chain data was written." }
+          "OK: the built executable simulated $((Get-Content smoke-out\chains.csv).Count) lines of chain data"
 
       - name: Logo icon is embedded in the executable (diagnostic)
         continue-on-error: true
@@ -168,6 +197,8 @@ jobs:
           --icon packaging/icon.icns
           --collect-submodules compositional_suite
           --collect-data compositional_suite
+          --hidden-import pandas._libs._cyutility
+          --hidden-import scipy._cyutility
           packaging/launcher.py
 
       - name: Application bundle was produced
